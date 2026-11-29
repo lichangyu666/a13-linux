@@ -1,0 +1,252 @@
+#!/bin/bash
+# ============================================================
+# Allwinner A13 (sun5i) Q8 平板 -> Debian armhf 构建脚本
+# 在 Ubuntu 22.04/24.04 虚拟机里以 root 运行（不要在 Windows 上跑）
+#
+# 产出:  out/sunxi-a13-sd.img   可直接用 Win32DiskImager/Rufus 写到 SD 卡
+#
+# 用法:
+#   sudo bash build-sunxi.sh              # 默认 4GB 镜像
+#   sudo IMG_SIZE=8G bash build-sunxi.sh  # 指定镜像大小
+# ============================================================
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+IMG_SIZE="${IMG_SIZE:-4G}"
+WORK="${WORK:-$PWD/work}"
+OUT="$PWD/out"
+ARCH=arm
+CROSS=arm-linux-gnueabihf-
+KVER="${KVER:-6.12.9}"
+
+# ---- 触摸屏参数（默认按 Q8 参考设计：Silead GSL1680）----
+TOUCH_COMPAT="${TOUCH_COMPAT:-silead,gsl1680}"
+TOUCH_REG="${TOUCH_REG:-0x40}"
+
+msg() { echo -e "\n\033[1;32m==> $*\033[0m"; }
+
+[ "$(id -u)" = 0 ] || { echo "请用 root 运行"; exit 1; }
+
+mkdir -p "$WORK" "$OUT"
+
+# ------------------------------------------------------------
+msg "0/6 安装构建依赖"
+apt-get update -qq
+apt-get install -y -qq build-essential git bison flex libssl-dev libgnutls28-dev \
+  bc device-tree-compiler swig python3-dev python3-setuptools python3-pyelftools \
+  gcc-arm-linux-gnueabihf u-boot-tools debootstrap qemu-user-static \
+  parted dosfstools e2fsprogs rsync wget xz-utils
+
+export ARCH CROSS_COMPILE=$CROSS
+
+# ------------------------------------------------------------
+msg "1/6 编译 U-Boot (q8_a13_tablet)"
+cd "$WORK"
+if [ ! -d u-boot ]; then
+  git clone --depth 1 https://source.denx.de/u-boot/u-boot.git
+fi
+cd u-boot
+make q8_a13_tablet_defconfig
+make -j"$(nproc)"
+[ -f u-boot-sunxi-with-spl.bin ] || { echo "U-Boot 产物缺失"; exit 1; }
+cp u-boot-sunxi-with-spl.bin "$WORK/"
+
+# ------------------------------------------------------------
+msg "2/6 下载并编译内核 $KVER (sunxi_defconfig)"
+cd "$WORK"
+if [ ! -d "linux-$KVER" ]; then
+  wget -c "https://cdn.kernel.org/pub/linux/kernel/v${KVER%%.*}.x/linux-$KVER.tar.xz"
+  tar xf "linux-$KVER.tar.xz"
+fi
+cd "linux-$KVER"
+
+# 用社区已经在这台机器上验证过能启动的 .config
+# 来源: https://github.com/frivermen/allwinner_a13_debian
+wget -q -O .config https://raw.githubusercontent.com/frivermen/allwinner_a13_debian/main/.config
+scripts/config --enable CONFIG_INPUT_TOUCHSCREEN_SILEAD
+scripts/config --enable CONFIG_TOUCHSCREEN_EDT_FT5X06
+scripts/config --enable CONFIG_TOUCHSCREEN_GOODIX
+scripts/config --enable CONFIG_DRM_SUN4I
+scripts/config --enable CONFIG_FB_SIMPLE
+scripts/config --enable CONFIG_MMC_SUNXI
+scripts/config --enable CONFIG_RTL8XXXU
+make olddefconfig
+
+make -j"$(nproc)" zImage modules dtbs
+
+cp arch/arm/boot/zImage "$WORK/"
+cp arch/arm/boot/dts/allwinner/sun5i-a13-q8-tablet.dtb "$WORK/"
+make modules_install INSTALL_MOD_PATH="$WORK/modules" -j"$(nproc)"
+
+# ------------------------------------------------------------
+msg "3/6 给设备树补上触摸屏节点 (原厂 Q8 dts 里是 disabled)"
+DTS=arch/arm/boot/dts/allwinner/sun5i-a13-q8-tablet.dts
+if ! grep -q "touchscreen@${TOUCH_REG#0x}" "$DTS" 2>/dev/null; then
+  cat >> "$DTS" <<EOF
+
+/* --- 由构建脚本追加：启用触摸屏 --- */
+&i2c1 {
+	status = "okay";
+};
+
+&touchscreen {
+	compatible = "$TOUCH_COMPAT";
+	reg = <$TOUCH_REG>;
+	firmware-name = "gsl1680-q8.fw";
+	touchscreen-size-x = <800>;
+	touchscreen-size-y = <480>;
+	status = "okay";
+};
+EOF
+  make dtbs
+  cp arch/arm/boot/dts/allwinner/sun5i-a13-q8-tablet.dtb "$WORK/"
+fi
+
+# ------------------------------------------------------------
+msg "4/6 构建 Debian armhf 最小根文件系统"
+RFS="$WORK/rootfs"
+if [ ! -d "$RFS/etc" ]; then
+  debootstrap --arch=armhf --variant=minbase --foreign \
+    --include=systemd-sysv,udev,ifupdown,iproute2,openssh-server \
+    bookworm "$RFS" http://deb.debian.org/debian
+
+  cp /usr/bin/qemu-arm-static "$RFS/usr/bin/"
+  chroot "$RFS" /debootstrap/debootstrap --second-stage
+
+  # 软件源
+  cat > "$RFS/etc/apt/sources.list" <<'EOF'
+deb http://deb.debian.org/debian bookworm main contrib non-free non-free-firmware
+deb http://deb.debian.org/debian bookworm-updates main contrib non-free non-free-firmware
+EOF
+
+  mount --bind /dev  "$RFS/dev"
+  mount --bind /proc "$RFS/proc"
+  mount --bind /sys  "$RFS/sys"
+
+  chroot "$RFS" bash -c '
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    # 桌面极简：Xorg + openbox + 轻量浏览器，不加 recommends 控制体积
+    apt-get install -y --no-install-recommends \
+      xserver-xorg xserver-xorg-input-libinput xinit openbox \
+      xterm netsurf-gtk fonts-noto-cjk fonts-dejavu-core \
+      wpasupplicant wireless-tools iw net-tools \
+      sudo nano htop alsa-utils \
+      firmware-realtek firmware-ralink
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+
+    # hostname / fstab / 自动登录到 X
+    echo a13pad > /etc/hostname
+    echo "127.0.0.1 localhost a13pad" > /etc/hosts
+    cat > /etc/fstab <<FSTAB
+/dev/mmcblk0p2  /      ext4  defaults,noatime,errors=remount-ro  0 1
+proc            /proc  proc  defaults                              0 0
+FSTAB
+
+    # 开机直接进图形界面（tty1 自动登录，跳过 getty）
+    mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d
+    sed -i "s|^ExecStart=.*|ExecStart=-/sbin/agetty --autologin root --noclear %I \$TERM|" \
+      /lib/systemd/system/getty@.service
+    cat > /etc/profile.d/autostart-x.sh <<"EOF2"
+if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
+  exec startx
+fi
+EOF2
+
+    # xinit：登录后直接进 openbox
+    cat > /root/.xinitrc <<'XINIT'
+#!/bin/sh
+xset s off
+exec openbox-session
+XINIT
+    chmod +x /root/.xinitrc
+
+    # openbox 右键菜单：浏览器 + 终端
+    mkdir -p /root/.config/openbox
+    cat > /root/.config/openbox/menu.xml <<'MENU'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu>
+<menu id="root-menu" label="A13">
+  <item label="浏览器 NetSurf"><action name="Execute"><execute>netsurf-gtk</execute></action></item>
+  <item label="终端"><action name="Execute"><execute>xterm</execute></action></item>
+  <separator/>
+  <item label="重启"><action name="Execute"><execute>systemctl reboot</execute></action></item>
+  <item label="关机"><action name="Execute"><execute>systemctl poweroff</execute></action></item>
+</menu>
+</openbox_menu>
+MENU
+
+    # 根密码
+    echo "root:a13pad" | chpasswd
+  '
+
+  umount "$RFS/dev" "$RFS/proc" "$RFS/sys"
+  rm -f "$RFS/usr/bin/qemu-arm-static"
+fi
+
+# 内核模块
+mkdir -p "$RFS/lib/modules"
+rsync -a "$WORK/modules/lib/modules/" "$RFS/lib/modules/"
+
+# 触摸固件占位说明
+mkdir -p "$RFS/lib/firmware"
+cat > "$RFS/lib/firmware/README-silead.txt" <<'EOF'
+主线 silead 驱动需要与屏幕匹配的 gsl1680-*.fw 固件。
+放好后在 /etc/modprobe.d/silead.conf 里指定:
+  options silead_ts firmware_name=你的文件名.fw
+固件可从原厂 Android 的 /system/vendor/modules/gsl1680.ko 中提取。
+EOF
+
+# ------------------------------------------------------------
+msg "5/6 组装 SD 卡镜像"
+IMG="$OUT/sunxi-a13-sd.img"
+rm -f "$IMG"
+truncate -s "$IMG_SIZE" "$IMG"
+
+# 分区1: 1MiB~65MiB FAT16 启动分区 ; 分区2: 65MiB~ 剩余 ext4
+parted -s "$IMG" mklabel msdos
+parted -s "$IMG" mkpart primary fat16 1MiB 65MiB
+parted -s "$IMG" mkpart primary ext4  65MiB 100%
+parted -s "$IMG" set 1 lba on
+
+# U-Boot SPL 写到 8KiB 偏移（A13 BROM 从这里取）
+dd if="$WORK/u-boot-sunxi-with-spl.bin" of="$IMG" bs=1024 seek=8 conv=notrunc status=none
+
+LOOP=$(losetup -f --show -P "$IMG")
+trap 'umount -q "$WORK/mnt-boot" 2>/dev/null; umount -q "$WORK/mnt-root" 2>/dev/null; losetup -d "$LOOP" 2>/dev/null' EXIT
+
+mkfs.vfat -F 16 -n BOOT "${LOOP}p1" >/dev/null
+mkfs.ext4 -q -L rootfs -O ^has_journal "${LOOP}p2"
+
+mkdir -p "$WORK/mnt-boot" "$WORK/mnt-root"
+mount "${LOOP}p1" "$WORK/mnt-boot"
+mount "${LOOP}p2" "$WORK/mnt-root"
+
+cp "$WORK/zImage"                       "$WORK/mnt-boot/"
+cp "$WORK/sun5i-a13-q8-tablet.dtb"      "$WORK/mnt-boot/"
+
+cat > "$WORK/mnt-boot/boot.cmd" <<'EOF'
+setenv bootargs console=ttyS0,115200 root=/dev/mmcblk0p2 rootwait rw panic=10
+load mmc 0:1 0x43000000 sun5i-a13-q8-tablet.dtb
+load mmc 0:1 0x42000000 zImage
+bootz 0x42000000 - 0x43000000
+EOF
+mkimage -C none -A arm -T script -d "$WORK/mnt-boot/boot.cmd" "$WORK/mnt-boot/boot.scr" >/dev/null
+
+rsync -a "$RFS/" "$WORK/mnt-root/"
+sync
+
+umount "$WORK/mnt-boot"
+umount "$WORK/mnt-root"
+losetup -d "$LOOP"
+trap - EXIT
+
+# ------------------------------------------------------------
+msg "6/6 完成"
+echo ""
+echo "镜像: $IMG  ($(du -h "$IMG" | cut -f1))"
+echo ""
+echo "写入 SD 卡（Windows 上用 Rufus 选 DD 模式，或 Win32DiskImager）"
+echo "平板插入卡后上电，A13 BROM 会优先从 SD 卡启动。"

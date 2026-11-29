@@ -1,0 +1,38 @@
+name: Build A13 SD Image
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装编译工具
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential git bison flex libssl-dev libgnutls28-dev \
+            bc device-tree-compiler swig python3-dev python3-setuptools \
+            gcc-arm-linux-gnueabihf u-boot-tools debootstrap qemu-user-static \
+            parted dosfstools e2fsprogs rsync wget xz-utils
+
+      - name: 开始编译镜像
+        run: sudo -E IMG_SIZE=4G bash build-sunxi.sh
+
+      - name: 压缩
+        run: |
+          cd out
+          ls -lh
+          xz -T0 -6 -v sunxi-a13-sd.img
+
+      - name: 上传成品
+        uses: actions/upload-artifact@v4
+        with:
+          name: a13-sd-image
+          path: out/sunxi-a13-sd.img.xz
+          retention-days: 30
