@@ -13,13 +13,20 @@ cd "$OUTDIR" || exit 1
 
 C="curl -sk -m 60"
 
-echo "[$(date +%H:%M:%S)] 等待构建完成..."
+EXPECT_SHA="${EXPECT_SHA:-}"
+echo "[$(date +%H:%M:%S)] 等待构建完成... (目标 commit: ${EXPECT_SHA:-任意最新})"
 while true; do
-    J=$($C "$API/actions/runs?per_page=1")
+    J=$($C -H "Cache-Control: no-cache" "$API/actions/runs?per_page=1&nocache=$(date +%s%N)")
     ST=$(echo "$J" | tr ',' '\n' | grep -m1 '"status"' | sed 's/.*: *"//;s/".*//')
     CO=$(echo "$J" | tr ',' '\n' | grep -m1 '"conclusion"' | sed 's/.*: *"//;s/".*//')
     RID=$(echo "$J" | tr ',' '\n' | grep -m1 '"id"' | sed 's/.*: *//;s/[,}].*//')
-    echo "[$(date +%H:%M:%S)] run=$RID status=$ST conclusion=$CO"
+    SHA=$(echo "$J" | tr ',' '\n' | grep -m1 '"head_sha"' | sed 's/.*: *"//;s/".*//')
+    echo "[$(date +%H:%M:%S)] run=$RID sha=${SHA:0:7} status=$ST conclusion=$CO"
+    if [ -n "$EXPECT_SHA" ] && [ "${SHA:0:${#EXPECT_SHA}}" != "$EXPECT_SHA" ]; then
+        echo "还没出现目标 commit 的运行，继续等..."
+        sleep 45
+        continue
+    fi
     if [ "$ST" = "completed" ]; then
         [ "$CO" = "success" ] || { echo "BUILD_FAILED=$CO"; exit 11; }
         break
@@ -28,7 +35,7 @@ while true; do
 done
 
 echo "[$(date +%H:%M:%S)] 查找 artifact..."
-A=$($C "$API/actions/runs/$RID/artifacts")
+A=$($C -H "Cache-Control: no-cache" "$API/actions/runs/$RID/artifacts?nocache=$(date +%s%N)")
 AID=$(echo "$A" | tr ',' '\n' | grep -m1 '"id"' | sed 's/.*: *//;s/[,}].*//')
 SZ=$(echo "$A" | tr ',' '\n' | grep -m1 'size_in_bytes' | sed 's/.*: *//;s/[,}].*//')
 echo "artifact=$AID size=$(( ${SZ:-0} / 1048576 ))MB"

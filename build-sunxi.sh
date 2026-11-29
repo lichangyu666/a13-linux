@@ -154,7 +154,25 @@ FSTAB
     sed -i "s|^ExecStart=.*|ExecStart=-/sbin/agetty --autologin root --noclear %I \$TERM|" \
       /lib/systemd/system/getty@.service
 
-    # 关键诊断：把内核日志写到 FAT 启动分区，Windows 上可直接读
+    # 关键诊断：把内核日志和硬件探测结果写到 FAT 启动分区，Windows 上可直接读
+    cat > /usr/local/bin/dumplog.sh <<"DLSH"
+#!/bin/sh
+mkdir -p /mnt/boot
+mount -t vfat -o rw /dev/mmcblk0p1 /mnt/boot 2>/dev/null || exit 0
+dmesg > /mnt/boot/dmesg.txt 2>&1
+journalctl -b --no-pager > /mnt/boot/journal.txt 2>&1
+cp /proc/mtd /mnt/boot/proc_mtd.txt 2>/dev/null
+cp /proc/bus/input/devices /mnt/boot/input.txt 2>/dev/null
+lsmod > /mnt/boot/modules.txt 2>&1
+dmesg | grep -iE 'touch|silead|gsl|goodix|ft5|gt9|i2c' > /mnt/boot/touch.txt 2>&1
+dmesg | grep -iE 'wlan|wifi|8188|8192|esp8089|8723|4330|xr819|sdio|mmc' > /mnt/boot/wifi.txt 2>&1
+ls -l /sys/class/net/ /sys/class/backlight/ /sys/class/graphics/ > /mnt/boot/sysdev.txt 2>&1
+uname -a > /mnt/boot/version.txt 2>&1
+sync
+umount /mnt/boot
+DLSH
+    chmod +x /usr/local/bin/dumplog.sh
+
     cat > /etc/systemd/system/dumplog.service <<"DLOG"
 [Unit]
 Description=Dump boot log to FAT boot partition
@@ -163,7 +181,7 @@ Before=getty@tty1.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c "mkdir -p /mnt/boot; mount -t vfat -o rw /dev/mmcblk0p1 /mnt/boot; dmesg > /mnt/boot/dmesg.txt; journalctl -b --no-pager > /mnt/boot/journal.txt 2>&1; sync; umount /mnt/boot"
+ExecStart=/usr/local/bin/dumplog.sh
 [Install]
 WantedBy=multi-user.target
 DLOG
