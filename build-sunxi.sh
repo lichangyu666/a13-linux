@@ -47,6 +47,10 @@ if [ ! -d u-boot ]; then
 fi
 cd u-boot
 make q8_a13_tablet_defconfig
+# 关键：让 U-Boot 把已点亮的 framebuffer 信息写进设备树，
+# 内核的 simpledrm 才能在 DRM 驱动接管失败时接管这块屏并显示文字
+scripts/config --enable CONFIG_VIDEO_DT_SIMPLEFB 2>/dev/null || echo "CONFIG_VIDEO_DT_SIMPLEFB=y" >> .config
+make olddefconfig
 make -j"$(nproc)"
 [ -f u-boot-sunxi-with-spl.bin ] || { echo "U-Boot 产物缺失"; exit 1; }
 cp u-boot-sunxi-with-spl.bin "$WORK/"
@@ -75,7 +79,43 @@ scripts/config --enable CONFIG_GPIO_AXP20X
 scripts/config --enable CONFIG_FB_SIMPLE
 scripts/config --enable CONFIG_MMC_SUNXI
 scripts/config --enable CONFIG_RTL8XXXU
+# --- 黑屏修复三件套（来源：linux-sunxi 邮件列表同款 A13 平板实测）---
+# 1) AXP209 的 pinctrl：屏幕和背光的使能脚都挂在 AXP209 的 GPIO 上
+#    (panel: axp_gpio 0 / backlight: axp_gpio 1)，没有这个控制器就两个都点不亮
+scripts/config --enable CONFIG_MFD_AXP20X
+scripts/config --enable CONFIG_MFD_AXP20X_I2C
+scripts/config --enable CONFIG_MFD_AXP20X_RSB 2>/dev/null || true
+scripts/config --enable CONFIG_PINCTRL_AXP209
+scripts/config --enable CONFIG_AXP20X_POWER
+# 2) simpledrm + fbdev 模拟：DRM 驱动接管失败时兜底显示，保证能看到内核日志
+scripts/config --enable CONFIG_DRM
+scripts/config --enable CONFIG_DRM_SIMPLEDRM
+scripts/config --enable CONFIG_DRM_FBDEV_EMULATION
+# 3) framebuffer console 与开机 logo
+scripts/config --enable CONFIG_FRAMEBUFFER_CONSOLE
+scripts/config --enable CONFIG_FRAMEBUFFER_CONSOLE_DETECT_PRIMARY
+scripts/config --enable CONFIG_LOGO
+scripts/config --enable CONFIG_LOGO_LINUX_CLUT224
+# 允许用户态直接操作 PWM（背光兜底用）
+scripts/config --enable CONFIG_PWM_SYSFS
 make olddefconfig
+
+# 哨兵：确认关键配置真的落进 .config 了（否则编译一小时才发现白做）
+CRIT=""
+for sym in PINCTRL_AXP209 BACKLIGHT_PWM FRAMEBUFFER_CONSOLE DRM_SIMPLEDRM; do
+  if ! grep -qE "^CONFIG_${sym}=(y|m)" .config; then CRIT="$CRIT $sym"; fi
+done
+if [ -n "$CRIT" ]; then
+  echo "!! 致命：以下配置未生效:$CRIT"
+  echo "!! 中止构建，避免产出一个必然黑屏的镜像"
+  exit 1
+fi
+for sym in DRM_SUN4I DRM_FBDEV_EMULATION PWM_SUN4I DRM_PANEL_SIMPLE \
+           REGULATOR_AXP20X AXP20X_POWER MMC_SUNXI TOUCHSCREEN_SILEAD; do
+  grep -qE "^CONFIG_${sym}=(y|m)" .config || echo "   [警告] $sym 未生效"
+done
+echo "关键配置全部就绪"
+grep -E "^CONFIG_(PINCTRL_AXP209|BACKLIGHT_PWM|FRAMEBUFFER_CONSOLE|DRM_SIMPLEDRM|DRM_SUN4I)=" .config
 
 make -j"$(nproc)" zImage modules dtbs
 
@@ -101,6 +141,21 @@ if ! grep -q "touchscreen@${TOUCH_REG#0x}" "$DTS" 2>/dev/null; then
 	touchscreen-size-x = <800>;
 	touchscreen-size-y = <480>;
 	status = "okay";
+};
+
+/*
+ * 背光的 PWM 控制器在 sun5i-a13.dtsi 里默认是 disabled，
+ * 不打开的话 pwm-backlight 拿不到 PWM 就直接 probe 失败，背光永远不亮。
+ * 这里只置 okay，不声明 pinctrl——PB2 的引脚复用由 U-Boot 已经设好，
+ * 内核不碰引脚就不会把背光弄灭。
+ */
+&pwm {
+	status = "okay";
+};
+
+/* --- micro-USB 从 OTG 改成 host，才能给外接鼠标/键盘供电 --- */
+&usb_otg {
+	dr_mode = "host";
 };
 EOF
   make dtbs
@@ -189,18 +244,41 @@ DLOG
     mkdir -p /etc/systemd/system/multi-user.target.wants
     ln -sf /etc/systemd/system/dumplog.service /etc/systemd/system/multi-user.target.wants/dumplog.service
 
-    # 强制解除屏幕空白 + 背光拉到最大（防止驱动接管时把屏幕关掉）
+    # 强制点亮屏幕 + 背光（针对 pwm-backlight 在 A13 上误关背光的内核已知缺陷）
     cat > /usr/local/bin/fixdisplay.sh <<"FDSH"
 #!/bin/sh
+# 内核 bug 198823：pwm_bl 的 "check PWM state" 补丁会把 A13 平板的背光关掉。
+# 症状：开机企鹅出现后全黑、完全不发光。解法是显式写 bl_power=0 再拉满亮度。
 for f in /sys/class/graphics/fb*/blank; do
-  [ -e "$f" ] && echo 0 > "$f"
+  [ -e "$f" ] && echo 0 > "$f" 2>/dev/null
 done
+
+# 1) 先解除背光电源关闭状态（这一步是解黑屏的关键）
+for p in /sys/class/backlight/*/bl_power; do
+  [ -e "$p" ] && echo 0 > "$p" 2>/dev/null
+done
+
+# 2) 再把亮度拉满
 for b in /sys/class/backlight/*/brightness; do
   [ -e "$b" ] || continue
   d=$(dirname "$b")
   m=$(cat "$d/max_brightness" 2>/dev/null)
-  [ -n "$m" ] && echo "$m" > "$b"
+  if [ -n "$m" ] && [ "$m" -gt 0 ] 2>/dev/null; then echo "$m" > "$b" 2>/dev/null; fi
 done
+
+# 3) 兜底：如果背光设备根本没注册（pwm_bl probe 失败），直接操作 PB2 对应的 PWM0
+if [ ! -e /sys/class/backlight ] || [ -z "$(ls -A /sys/class/backlight 2>/dev/null)" ]; then
+  for chip in /sys/class/pwm/pwmchip*; do
+    [ -d "$chip" ] || continue
+    echo 0 > "$chip/export" 2>/dev/null
+    for pw in "$chip"/pwm*; do
+      [ -d "$pw" ] || continue
+      echo 50000 > "$pw/period" 2>/dev/null
+      echo 50000 > "$pw/duty_cycle" 2>/dev/null
+      echo 1 > "$pw/enable" 2>/dev/null
+    done
+  done
+fi
 exit 0
 FDSH
     chmod +x /usr/local/bin/fixdisplay.sh
@@ -208,15 +286,38 @@ FDSH
     cat > /etc/systemd/system/fixdisplay.service <<"FDSP"
 [Unit]
 Description=Force framebuffer on and backlight max
-After=multi-user.target
+After=sysinit.target local-fs.target
+Before=getty@tty1.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/bin/fixdisplay.sh
+# 背光设备可能比本服务更晚注册，开机头十几秒内反复补几次
+ExecStartPost=/bin/sh -c '/usr/local/bin/fixdisplay.sh; sleep 3; /usr/local/bin/fixdisplay.sh; sleep 5; /usr/local/bin/fixdisplay.sh; sleep 8; /usr/local/bin/fixdisplay.sh'
 [Install]
 WantedBy=multi-user.target
 FDSP
     ln -sf /etc/systemd/system/fixdisplay.service /etc/systemd/system/multi-user.target.wants/fixdisplay.service
+
+    # tty1 登录后直接在屏上打印一块状态，肉眼即可判断系统走到哪一步
+    cat > /etc/profile.d/00-a13-info.sh <<"INFO"
+#!/bin/sh
+[ -n "$DISPLAY" ] && return 0
+echo ""
+echo "================ A13 Linux 已启动 ================"
+echo " 背光:"
+for b in /sys/class/backlight/*; do
+  [ -e "$b" ] && echo "   $b brightness=$(cat $b/brightness 2>/dev/null)/$(cat $b/max_brightness 2>/dev/null) bl_power=$(cat $b/bl_power 2>/dev/null)"
+done
+[ -e /sys/class/backlight ] && [ -z "$(ls -A /sys/class/backlight 2>/dev/null)" ] && echo "   (无背光设备)"
+echo " 显示:"
+for f in /sys/class/graphics/fb*; do [ -e "$f" ] && echo "   $f"; done
+echo " 网络:"
+ip -4 addr show 2>/dev/null | grep "inet " | sed "s/^/   /"
+echo " 图形界面: 输入 startx"
+echo "=================================================="
+INFO
+    chmod +x /etc/profile.d/00-a13-info.sh
 
     # xinit：登录后直接进 openbox
     cat > /root/.xinitrc <<"XINIT"
