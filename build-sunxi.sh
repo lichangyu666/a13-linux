@@ -63,7 +63,7 @@ cd "linux-$KVER"
 # 用社区已经在这台机器上验证过能启动的 .config
 # 来源: https://github.com/frivermen/allwinner_a13_debian
 wget -q -O .config https://raw.githubusercontent.com/frivermen/allwinner_a13_debian/main/.config
-scripts/config --enable CONFIG_INPUT_TOUCHSCREEN_SILEAD
+scripts/config --enable CONFIG_TOUCHSCREEN_SILEAD
 scripts/config --enable CONFIG_TOUCHSCREEN_EDT_FT5X06
 scripts/config --enable CONFIG_TOUCHSCREEN_GOODIX
 scripts/config --enable CONFIG_DRM_SUN4I

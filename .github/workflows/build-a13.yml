@@ -26,9 +26,11 @@ jobs:
 
       - name: 压缩
         run: |
+          sudo chown -R "$(id -u):$(id -g)" out
           cd out
           ls -lh
           xz -T0 -6 -v sunxi-a13-sd.img
+          ls -lh
 
       - name: 上传成品
         uses: actions/upload-artifact@v4
