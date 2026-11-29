@@ -125,6 +125,7 @@ deb http://deb.debian.org/debian bookworm-updates main contrib non-free non-free
 EOF
 
   mount --bind /dev  "$RFS/dev"
+  mount --bind /dev/pts "$RFS/dev/pts"
   mount --bind /proc "$RFS/proc"
   mount --bind /sys  "$RFS/sys"
 
@@ -164,8 +165,8 @@ journalctl -b --no-pager > /mnt/boot/journal.txt 2>&1
 cp /proc/mtd /mnt/boot/proc_mtd.txt 2>/dev/null
 cp /proc/bus/input/devices /mnt/boot/input.txt 2>/dev/null
 lsmod > /mnt/boot/modules.txt 2>&1
-dmesg | grep -iE 'touch|silead|gsl|goodix|ft5|gt9|i2c' > /mnt/boot/touch.txt 2>&1
-dmesg | grep -iE 'wlan|wifi|8188|8192|esp8089|8723|4330|xr819|sdio|mmc' > /mnt/boot/wifi.txt 2>&1
+dmesg | grep -iE "touch|silead|gsl|goodix|ft5|gt9|i2c" > /mnt/boot/touch.txt 2>&1
+dmesg | grep -iE "wlan|wifi|8188|8192|esp8089|8723|4330|xr819|sdio|mmc" > /mnt/boot/wifi.txt 2>&1
 ls -l /sys/class/net/ /sys/class/backlight/ /sys/class/graphics/ > /mnt/boot/sysdev.txt 2>&1
 uname -a > /mnt/boot/version.txt 2>&1
 sync
@@ -185,7 +186,8 @@ ExecStart=/usr/local/bin/dumplog.sh
 [Install]
 WantedBy=multi-user.target
 DLOG
-    systemctl enable dumplog.service
+    mkdir -p /etc/systemd/system/multi-user.target.wants
+    ln -sf /etc/systemd/system/dumplog.service /etc/systemd/system/multi-user.target.wants/dumplog.service
 
     # 强制解除屏幕空白 + 背光拉到最大（防止驱动接管时把屏幕关掉）
     cat > /usr/local/bin/fixdisplay.sh <<"FDSH"
@@ -214,10 +216,10 @@ ExecStart=/usr/local/bin/fixdisplay.sh
 [Install]
 WantedBy=multi-user.target
 FDSP
-    systemctl enable fixdisplay.service
+    ln -sf /etc/systemd/system/fixdisplay.service /etc/systemd/system/multi-user.target.wants/fixdisplay.service
 
     # xinit：登录后直接进 openbox
-    cat > /root/.xinitrc <<'XINIT'
+    cat > /root/.xinitrc <<"XINIT"
 #!/bin/sh
 xset s off
 exec openbox-session
@@ -226,7 +228,7 @@ XINIT
 
     # openbox 右键菜单：浏览器 + 终端
     mkdir -p /root/.config/openbox
-    cat > /root/.config/openbox/menu.xml <<'MENU'
+    cat > /root/.config/openbox/menu.xml <<"MENU"
 <?xml version="1.0" encoding="UTF-8"?>
 <openbox_menu>
 <menu id="root-menu" label="A13">
@@ -243,8 +245,20 @@ MENU
     echo "root:a13pad" | chpasswd
   '
 
+  umount "$RFS/dev/pts" 2>/dev/null || true
   umount "$RFS/dev" "$RFS/proc" "$RFS/sys"
   rm -f "$RFS/usr/bin/qemu-arm-static"
+
+  # 哨兵检查：确认 chroot 里的配置真的写进去了
+  if [ ! -f "$RFS/etc/systemd/system/dumplog.service" ]; then
+    echo "!! rootfs 配置未生效，chroot 段可能被引号破坏"
+    exit 1
+  fi
+  if [ ! -f "$RFS/usr/local/bin/fixdisplay.sh" ]; then
+    echo "!! fixdisplay.sh 缺失"
+    exit 1
+  fi
+  echo "==> rootfs 配置校验通过"
 fi
 
 # 内核模块
