@@ -293,7 +293,7 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/bin/fixdisplay.sh
 # 背光设备可能比本服务更晚注册，开机头十几秒内反复补几次
-ExecStartPost=/bin/sh -c '/usr/local/bin/fixdisplay.sh; sleep 3; /usr/local/bin/fixdisplay.sh; sleep 5; /usr/local/bin/fixdisplay.sh; sleep 8; /usr/local/bin/fixdisplay.sh'
+ExecStartPost=/bin/sh -c "/usr/local/bin/fixdisplay.sh; sleep 3; /usr/local/bin/fixdisplay.sh; sleep 5; /usr/local/bin/fixdisplay.sh"
 [Install]
 WantedBy=multi-user.target
 FDSP
