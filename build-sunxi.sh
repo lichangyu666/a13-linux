@@ -169,6 +169,35 @@ WantedBy=multi-user.target
 DLOG
     systemctl enable dumplog.service
 
+    # 强制解除屏幕空白 + 背光拉到最大（防止驱动接管时把屏幕关掉）
+    cat > /usr/local/bin/fixdisplay.sh <<"FDSH"
+#!/bin/sh
+for f in /sys/class/graphics/fb*/blank; do
+  [ -e "$f" ] && echo 0 > "$f"
+done
+for b in /sys/class/backlight/*/brightness; do
+  [ -e "$b" ] || continue
+  d=$(dirname "$b")
+  m=$(cat "$d/max_brightness" 2>/dev/null)
+  [ -n "$m" ] && echo "$m" > "$b"
+done
+exit 0
+FDSH
+    chmod +x /usr/local/bin/fixdisplay.sh
+
+    cat > /etc/systemd/system/fixdisplay.service <<"FDSP"
+[Unit]
+Description=Force framebuffer on and backlight max
+After=multi-user.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/fixdisplay.sh
+[Install]
+WantedBy=multi-user.target
+FDSP
+    systemctl enable fixdisplay.service
+
     # xinit：登录后直接进 openbox
     cat > /root/.xinitrc <<'XINIT'
 #!/bin/sh
