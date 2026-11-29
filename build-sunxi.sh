@@ -67,6 +67,11 @@ scripts/config --enable CONFIG_TOUCHSCREEN_SILEAD
 scripts/config --enable CONFIG_TOUCHSCREEN_EDT_FT5X06
 scripts/config --enable CONFIG_TOUCHSCREEN_GOODIX
 scripts/config --enable CONFIG_DRM_SUN4I
+scripts/config --enable CONFIG_DRM_PANEL_SIMPLE
+scripts/config --enable CONFIG_BACKLIGHT_PWM
+scripts/config --enable CONFIG_PWM_SUN4I
+scripts/config --enable CONFIG_REGULATOR_AXP20X
+scripts/config --enable CONFIG_GPIO_AXP20X
 scripts/config --enable CONFIG_FB_SIMPLE
 scripts/config --enable CONFIG_MMC_SUNXI
 scripts/config --enable CONFIG_RTL8XXXU
@@ -145,15 +150,24 @@ EOF
 proc            /proc  proc  defaults                              0 0
 FSTAB
 
-    # 开机直接进图形界面（tty1 自动登录，跳过 getty）
-    mkdir -p /etc/systemd/system/serial-getty@ttyS0.service.d
+    # tty1 自动登录，给一个不需要键盘密码的文字控制台
     sed -i "s|^ExecStart=.*|ExecStart=-/sbin/agetty --autologin root --noclear %I \$TERM|" \
       /lib/systemd/system/getty@.service
-    cat > /etc/profile.d/autostart-x.sh <<"EOF2"
-if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
-  exec startx
-fi
-EOF2
+
+    # 关键诊断：把内核日志写到 FAT 启动分区，Windows 上可直接读
+    cat > /etc/systemd/system/dumplog.service <<"DLOG"
+[Unit]
+Description=Dump boot log to FAT boot partition
+After=local-fs.target
+Before=getty@tty1.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c "mkdir -p /mnt/boot; mount -t vfat -o rw /dev/mmcblk0p1 /mnt/boot; dmesg > /mnt/boot/dmesg.txt; journalctl -b --no-pager > /mnt/boot/journal.txt 2>&1; sync; umount /mnt/boot"
+[Install]
+WantedBy=multi-user.target
+DLOG
+    systemctl enable dumplog.service
 
     # xinit：登录后直接进 openbox
     cat > /root/.xinitrc <<'XINIT'
@@ -228,7 +242,7 @@ cp "$WORK/zImage"                       "$WORK/mnt-boot/"
 cp "$WORK/sun5i-a13-q8-tablet.dtb"      "$WORK/mnt-boot/"
 
 cat > "$WORK/mnt-boot/boot.cmd" <<'EOF'
-setenv bootargs console=ttyS0,115200 root=/dev/mmcblk0p2 rootwait rw panic=10
+setenv bootargs console=tty0 console=ttyS0,115200 root=/dev/mmcblk0p2 rootwait rw loglevel=8 consoleblank=0 panic=10
 load mmc 0:1 0x43000000 sun5i-a13-q8-tablet.dtb
 load mmc 0:1 0x42000000 zImage
 bootz 0x42000000 - 0x43000000
