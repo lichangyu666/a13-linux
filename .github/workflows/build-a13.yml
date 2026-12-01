@@ -14,12 +14,31 @@ jobs:
 
       - name: 安装编译工具
         run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            build-essential git bison flex libssl-dev libgnutls28-dev \
-            bc device-tree-compiler swig python3-dev python3-setuptools \
-            gcc-arm-linux-gnueabihf u-boot-tools debootstrap qemu-user-static \
-            parted dosfstools e2fsprogs rsync wget xz-utils
+          set -u
+          PKGS="build-essential git bison flex libssl-dev libgnutls28-dev bc device-tree-compiler swig python3-dev python3-setuptools gcc-arm-linux-gnueabihf u-boot-tools debootstrap qemu-user-static parted dosfstools e2fsprogs rsync wget xz-utils"
+          ok=0
+          for i in 1 2 3 4 5 6; do
+            echo "===== apt 尝试 $i ====="
+            sudo apt-get update -qq \
+              -o Acquire::Retries=5 \
+              -o Acquire::http::Timeout=30 \
+              -o Acquire::https::Timeout=30 || true
+            if sudo apt-get install -y --fix-missing \
+                 -o Acquire::Retries=5 \
+                 -o Acquire::http::Timeout=30 \
+                 -o Acquire::https::Timeout=30 $PKGS; then
+              ok=1
+              break
+            fi
+            echo "第 $i 次失败，20 秒后重试"
+            sleep 20
+          done
+          if [ "$ok" != "1" ]; then echo "apt 安装反复失败"; exit 1; fi
+          echo "--- 校验关键工具 ---"
+          for t in arm-linux-gnueabihf-gcc dtc mkimage debootstrap mkfs.ext4; do
+            if ! command -v "$t" >/dev/null 2>&1; then echo "缺少 $t"; exit 1; fi
+            echo "ok: $t"
+          done
 
       - name: 开始编译镜像
         run: sudo -E IMG_SIZE=4G bash build-sunxi.sh

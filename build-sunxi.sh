@@ -31,11 +31,25 @@ mkdir -p "$WORK" "$OUT"
 
 # ------------------------------------------------------------
 msg "0/6 安装构建依赖"
-apt-get update -qq
-apt-get install -y -qq build-essential git bison flex libssl-dev libgnutls28-dev \
+export DEBIAN_FRONTEND=noninteractive
+PKGS="build-essential git bison flex libssl-dev libgnutls28-dev \
   bc device-tree-compiler swig python3-dev python3-setuptools python3-pyelftools \
   gcc-arm-linux-gnueabihf u-boot-tools debootstrap qemu-user-static \
-  parted dosfstools e2fsprogs rsync wget xz-utils
+  parted dosfstools e2fsprogs rsync wget xz-utils"
+APT_OK=0
+for i in 1 2 3 4 5; do
+  echo "===== 依赖安装尝试 $i ====="
+  apt-get update -qq -o Acquire::Retries=5 || true
+  if apt-get install -y -qq --fix-missing -o Acquire::Retries=5 $PKGS; then
+    APT_OK=1; break
+  fi
+  echo "第 $i 次失败，20 秒后重试"; sleep 20
+done
+[ "$APT_OK" = "1" ] || { echo "构建依赖安装失败，中止"; exit 1; }
+for t in arm-linux-gnueabihf-gcc dtc mkimage debootstrap mkfs.ext4; do
+  command -v "$t" >/dev/null 2>&1 || { echo "缺少 $t"; exit 1; }
+done
+echo "依赖就绪"
 
 export ARCH CROSS_COMPILE=$CROSS
 
