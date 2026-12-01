@@ -79,6 +79,28 @@ scripts/config --enable CONFIG_GPIO_AXP20X
 scripts/config --enable CONFIG_FB_SIMPLE
 scripts/config --enable CONFIG_MMC_SUNXI
 scripts/config --enable CONFIG_RTL8XXXU
+# --- USB 控制器（dmesg 显示完全没有 ehci/ohci/musb probe，WiFi 和鼠标都靠它）---
+scripts/config --enable CONFIG_USB
+scripts/config --enable CONFIG_USB_SUPPORT
+scripts/config --enable CONFIG_USB_EHCI_HCD
+scripts/config --enable CONFIG_USB_EHCI_HCD_PLATFORM
+scripts/config --enable CONFIG_USB_EHCI_ROOT_HUB_TT
+scripts/config --enable CONFIG_USB_OHCI_HCD
+scripts/config --enable CONFIG_USB_OHCI_HCD_PLATFORM
+scripts/config --enable CONFIG_USB_MUSB_HDRC
+scripts/config --enable CONFIG_USB_MUSB_SUNXI
+scripts/config --enable CONFIG_USB_MUSB_HOST
+scripts/config --enable CONFIG_NOP_USB_XCEIV
+scripts/config --enable CONFIG_USB_PHY
+scripts/config --enable CONFIG_USB_GADGET 2>/dev/null || true
+# USB WiFi 常见芯片
+scripts/config --enable CONFIG_RTL8188EU 2>/dev/null || true
+scripts/config --enable CONFIG_R8188EU 2>/dev/null || true
+scripts/config --enable CONFIG_USB_NET_RNDIS_WLAN 2>/dev/null || true
+scripts/config --enable CONFIG_CFG80211
+scripts/config --enable CONFIG_MAC80211
+scripts/config --enable CONFIG_WIRELESS 2>/dev/null || true
+scripts/config --enable CONFIG_WLAN 2>/dev/null || true
 # --- 黑屏修复三件套（来源：linux-sunxi 邮件列表同款 A13 平板实测）---
 # 1) AXP209 的 pinctrl：屏幕和背光的使能脚都挂在 AXP209 的 GPIO 上
 #    (panel: axp_gpio 0 / backlight: axp_gpio 1)，没有这个控制器就两个都点不亮
@@ -220,10 +242,50 @@ journalctl -b --no-pager > /mnt/boot/journal.txt 2>&1
 cp /proc/mtd /mnt/boot/proc_mtd.txt 2>/dev/null
 cp /proc/bus/input/devices /mnt/boot/input.txt 2>/dev/null
 lsmod > /mnt/boot/modules.txt 2>&1
+uname -a > /mnt/boot/version.txt 2>&1
+ls -l /sys/class/net/ /sys/class/graphics/ > /mnt/boot/sysdev.txt 2>&1
+
+# 背光 / PWM / GPIO / 时钟 全量快照（定位黑屏的关键证据）
+{
+  echo "===== backlight attrs ====="
+  for b in /sys/class/backlight/*/; do
+    [ -d "$b" ] || continue
+    echo "dev: $b"
+    for f in brightness actual_brightness max_brightness bl_power power type scale; do
+      [ -f "$b/$f" ] && echo "  $f = $(cat "$b/$f" 2>/dev/null)"
+    done
+  done
+  echo "===== pwm class ====="
+  ls -l /sys/class/pwm/ 2>&1
+  for p in /sys/class/pwm/pwmchip*/pwm*/*; do
+    [ -f "$p" ] && echo "  $p = $(cat "$p" 2>/dev/null)"
+  done
+  echo "===== debugfs pwm ====="
+  cat /sys/kernel/debug/pwm 2>&1
+  echo "===== debugfs gpio ====="
+  cat /sys/kernel/debug/gpio 2>&1
+  echo "===== clk pwm/pll/hosc ====="
+  grep -iE "pwm|pll6|hosc" /sys/kernel/debug/clk/clk_summary 2>&1
+  echo "===== dmesg pwm/backlight ====="
+  dmesg | grep -iE "pwm|backlight|bl_power" 2>&1
+} > /mnt/boot/bl.txt 2>&1
+
+{
+  echo "===== usb dmesg ====="
+  dmesg | grep -iE "usb|ehci|ohci|musb|dwc|vbus" 2>&1
+  echo "===== usb devices ====="
+  ls -l /sys/bus/usb/devices/ 2>&1
+} > /mnt/boot/usb.txt 2>&1
+
+{
+  echo "===== i2c devices ====="
+  ls -l /sys/bus/i2c/devices/ 2>&1
+  echo "===== gpio dump ====="
+  cat /sys/kernel/debug/gpio 2>&1
+} > /mnt/boot/i2c.txt 2>&1
+
 dmesg | grep -iE "touch|silead|gsl|goodix|ft5|gt9|i2c" > /mnt/boot/touch.txt 2>&1
 dmesg | grep -iE "wlan|wifi|8188|8192|esp8089|8723|4330|xr819|sdio|mmc" > /mnt/boot/wifi.txt 2>&1
-ls -l /sys/class/net/ /sys/class/backlight/ /sys/class/graphics/ > /mnt/boot/sysdev.txt 2>&1
-uname -a > /mnt/boot/version.txt 2>&1
 sync
 umount /mnt/boot
 DLSH
@@ -232,11 +294,13 @@ DLSH
     cat > /etc/systemd/system/dumplog.service <<"DLOG"
 [Unit]
 Description=Dump boot log to FAT boot partition
-After=local-fs.target
+After=local-fs.target fixdisplay.service
+Wants=fixdisplay.service
 Before=getty@tty1.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+ExecStartPre=/bin/sleep 6
 ExecStart=/usr/local/bin/dumplog.sh
 [Install]
 WantedBy=multi-user.target
@@ -247,38 +311,100 @@ DLOG
     # 强制点亮屏幕 + 背光（针对 pwm-backlight 在 A13 上误关背光的内核已知缺陷）
     cat > /usr/local/bin/fixdisplay.sh <<"FDSH"
 #!/bin/sh
-# 内核 bug 198823：pwm_bl 的 "check PWM state" 补丁会把 A13 平板的背光关掉。
-# 症状：开机企鹅出现后全黑、完全不发光。解法是显式写 bl_power=0 再拉满亮度。
+# A13 Q8 平板显示/背光修复 + 硬件上电
+# 背景：dmesg 显示 simpledrm + fbcon 已工作（100x30），但背光链路静默
+#      -> 说明内核确实接上了屏，问题只在背光使能/PWM 输出
+
+mkdir -p /mnt/fix
+mount -t vfat -o rw /dev/mmcblk0p1 /mnt/fix 2>/dev/null
+LOG=/mnt/fix/fixdisplay.log
+
+{
+echo ""
+echo "===== fixdisplay $(date) ====="
+
+# 0) 解除 framebuffer 空白
 for f in /sys/class/graphics/fb*/blank; do
   [ -e "$f" ] && echo 0 > "$f" 2>/dev/null
 done
 
-# 1) 先解除背光电源关闭状态（这一步是解黑屏的关键）
-for p in /sys/class/backlight/*/bl_power; do
-  [ -e "$p" ] && echo 0 > "$p" 2>/dev/null
+# 1) 记录修改前状态
+echo "--- before ---"
+for b in /sys/class/backlight/*/; do
+  [ -d "$b" ] || continue
+  echo "dev=$b"
+  for f in brightness actual_brightness max_brightness bl_power; do
+    [ -f "$b/$f" ] && echo "  $f=$(cat "$b/$f" 2>/dev/null)"
+  done
 done
 
-# 2) 再把亮度拉满
-for b in /sys/class/backlight/*/brightness; do
-  [ -e "$b" ] || continue
-  d=$(dirname "$b")
-  m=$(cat "$d/max_brightness" 2>/dev/null)
-  if [ -n "$m" ] && [ "$m" -gt 0 ] 2>/dev/null; then echo "$m" > "$b" 2>/dev/null; fi
+# 2) 解除 bl_power 关闭态，并把亮度拉满（内核 bug 198823 的解法）
+for b in /sys/class/backlight/*/; do
+  [ -d "$b" ] || continue
+  if echo 0 > "$b/bl_power" 2>/dev/null; then echo "  bl_power:=0 ok"; else echo "  bl_power:=0 FAIL"; fi
+  M=$(cat "$b/max_brightness" 2>/dev/null)
+  if [ -n "$M" ]; then
+    if echo "$M" > "$b/brightness" 2>/dev/null; then echo "  brightness:=$M ok"; else echo "  brightness:=$M FAIL"; fi
+  fi
 done
 
-# 3) 兜底：如果背光设备根本没注册（pwm_bl probe 失败），直接操作 PB2 对应的 PWM0
-if [ ! -e /sys/class/backlight ] || [ -z "$(ls -A /sys/class/backlight 2>/dev/null)" ]; then
-  for chip in /sys/class/pwm/pwmchip*; do
-    [ -d "$chip" ] || continue
-    echo 0 > "$chip/export" 2>/dev/null
-    for pw in "$chip"/pwm*; do
-      [ -d "$pw" ] || continue
-      echo 50000 > "$pw/period" 2>/dev/null
-      echo 50000 > "$pw/duty_cycle" 2>/dev/null
-      echo 1 > "$pw/enable" 2>/dev/null
+# 3) 复查
+echo "--- after ---"
+for b in /sys/class/backlight/*/; do
+  [ -d "$b" ] || continue
+  for f in brightness actual_brightness max_brightness bl_power; do
+    [ -f "$b/$f" ] && echo "  $f=$(cat "$b/$f" 2>/dev/null)"
+  done
+done
+
+# 4) 兜底：直接驱动 PWM0（PB2）。该面板极性为 INVERTED，duty=0 才是最亮
+echo "--- pwm direct ---"
+ls -l /sys/class/pwm/ 2>&1
+for chip in /sys/class/pwm/pwmchip*; do
+  [ -d "$chip" ] || continue
+  echo 0 > "$chip/export" 2>/dev/null
+  for pw in "$chip"/pwm*; do
+    [ -d "$pw" ] || continue
+    echo "pwm=$pw"
+    [ -f "$pw/polarity" ] && echo inversed > "$pw/polarity" 2>/dev/null
+    echo 50000 > "$pw/period" 2>/dev/null
+    echo 0 > "$pw/duty_cycle" 2>/dev/null
+    echo 1 > "$pw/enable" 2>/dev/null
+    for f in period duty_cycle polarity enable; do
+      [ -f "$pw/$f" ] && echo "  $f=$(cat "$pw/$f" 2>/dev/null)"
     done
   done
+done
+
+# 5) 触摸供电上电：PB3，pio base + 35
+echo "--- gpiochips ---"
+for gc in /sys/class/gpio/gpiochip*; do
+  [ -f "$gc/label" ] || continue
+  echo "$gc label=$(cat $gc/label 2>/dev/null) base=$(cat $gc/base 2>/dev/null)"
+done
+BASE=""
+for gc in /sys/class/gpio/gpiochip*; do
+  L=$(cat "$gc/label" 2>/dev/null)
+  case "$L" in
+    *1c20800*) BASE=$(cat "$gc/base" 2>/dev/null); break ;;
+  esac
+done
+if [ -n "$BASE" ]; then
+  N=$((BASE+35))
+  echo "pio base=$BASE PB3=gpio$N"
+  echo $N > /sys/class/gpio/export 2>/dev/null && echo "  export ok" || echo "  export fail"
+  echo out > /sys/class/gpio/gpio$N/direction 2>/dev/null
+  echo 1 > /sys/class/gpio/gpio$N/value 2>/dev/null
+  echo "  PB3 value=$(cat /sys/class/gpio/gpio$N/value 2>/dev/null)"
+else
+  echo "pio gpiochip NOT found"
 fi
+
+echo "===== end ====="
+} >> "$LOG" 2>&1
+
+sync
+umount /mnt/fix 2>/dev/null
 exit 0
 FDSH
     chmod +x /usr/local/bin/fixdisplay.sh
