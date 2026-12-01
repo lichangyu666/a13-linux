@@ -175,6 +175,17 @@ if ! grep -q "touchscreen@${TOUCH_REG#0x}" "$DTS" 2>/dev/null; then
 	status = "okay";
 };
 
+/*
+ * 关键改动：删掉背光的 enable-gpios。
+ * 该脚是 AXP209 的 GPIO1，U-Boot 已经把它拉高、背光是亮的（用户看到过白屏）。
+ * 但 pwm-backlight 驱动接管后会按自己的逻辑重新驱动这个脚，
+ * 而 AXP209 的 GPIO 方向/功能位在 6.x 内核上经常配不对，结果就是背光整片熄灭。
+ * 让内核完全不碰它，U-Boot 点亮的状态就能保持住。
+ */
+&backlight {
+	/delete-property/ enable-gpios;
+};
+
 /* --- micro-USB 从 OTG 改成 host，才能给外接鼠标/键盘供电 --- */
 &usb_otg {
 	dr_mode = "host";
