@@ -153,11 +153,7 @@ done
 echo "关键配置全部就绪"
 grep -E "^CONFIG_(PINCTRL_AXP209|BACKLIGHT_PWM|FRAMEBUFFER_CONSOLE|DRM_SIMPLEDRM|DRM_SUN4I)=" .config
 
-make -j"$(nproc)" zImage modules dtbs
-
-cp arch/arm/boot/zImage "$WORK/"
-cp arch/arm/boot/dts/allwinner/sun5i-a13-q8-tablet.dtb "$WORK/"
-make modules_install INSTALL_MOD_PATH="$WORK/modules" -j"$(nproc)"
+# 内核 zImage/模块的编译移到设备树补丁之后（见下面 3.5/6 段）
 
 # ------------------------------------------------------------
 msg "3/6 给设备树补上触摸屏节点 (原厂 Q8 dts 里是 disabled)"
@@ -221,9 +217,16 @@ reg_touch: regulator-touch {
 	dr_mode = "host";
 };
 EOF
-  make dtbs
-  cp arch/arm/boot/dts/allwinner/sun5i-a13-q8-tablet.dtb "$WORK/"
+make -j"$(nproc)" sun5i-a13-q8-tablet.dtb || { echo "!! 设备树编译失败，立即中止"; exit 1; }
+echo "==> 设备树语法校验通过"
+cp arch/arm/boot/dts/allwinner/sun5i-a13-q8-tablet.dtb "$WORK/"
 fi
+
+# 内核与模块放在设备树补丁之后编译，语法错误能在一分钟内暴露，不用白跑 40 分钟
+msg "3.5/6 编译内核与模块"
+make -j"$(nproc)" zImage modules dtbs
+cp arch/arm/boot/zImage "$WORK/"
+make modules_install INSTALL_MOD_PATH="$WORK/modules" -j"$(nproc)"
 
 # ------------------------------------------------------------
 msg "4/6 构建 Debian armhf 最小根文件系统"
