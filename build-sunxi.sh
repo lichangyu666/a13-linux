@@ -217,7 +217,10 @@ reg_touch: regulator-touch {
 	dr_mode = "host";
 };
 EOF
-make -j"$(nproc)" sun5i-a13-q8-tablet.dtb || { echo "!! 设备树编译失败，立即中止"; exit 1; }
+if ! make -j"$(nproc)" allwinner/sun5i-a13-q8-tablet.dtb; then
+  echo "==> 单目标编译失败，改为全量 dtbs 校验"
+  make -j"$(nproc)" dtbs || { echo "!! 设备树编译失败，立即中止"; exit 1; }
+fi
 echo "==> 设备树语法校验通过"
 cp arch/arm/boot/dts/allwinner/sun5i-a13-q8-tablet.dtb "$WORK/"
 fi
