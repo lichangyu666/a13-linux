@@ -166,29 +166,30 @@ if ! grep -q "touchscreen@${TOUCH_REG#0x}" "$DTS" 2>/dev/null; then
 	status = "okay";
 };
 
+/* 触摸芯片供电：PB3 (pio 1, pin 3)，2.8V 常开。
+ * silead 驱动只认 vddio-supply / avdd-supply，不认 power-gpios。 */
+/ {
+	reg_touch: regulator-touch {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd-touch";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&pio 1 3 0>;
+		enable-active-high;
+		regulator-always-on;
+		startup-delay-us = <10000>;
+	};
+};
+
 &touchscreen {
 	compatible = "$TOUCH_COMPAT";
 	reg = <$TOUCH_REG>;
 	firmware-name = "gsl1680-q8.fw";
 	touchscreen-size-x = <800>;
 	touchscreen-size-y = <480>;
-	/* silead 驱动只认 vddio-supply / avdd-supply，不认 power-gpios。
-	 * 触摸芯片供电脚是 PB3，用固定稳压器把它拉高，芯片才会在 I2C 上应答。 */
 	vddio-supply = <&reg_touch>;
 	avdd-supply = <&reg_touch>;
 	status = "okay";
-};
-
-/* 触摸芯片供电：PB3 (pio 1, pin 3)，2.8V 常开 */
-reg_touch: regulator-touch {
-	compatible = "regulator-fixed";
-	regulator-name = "vdd-touch";
-	regulator-min-microvolt = <2800000>;
-	regulator-max-microvolt = <2800000>;
-	gpio = <&pio 1 3 0>;
-	enable-active-high;
-	regulator-always-on;
-	startup-delay-us = <10000>;
 };
 
 /*
