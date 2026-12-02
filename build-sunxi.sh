@@ -176,7 +176,23 @@ if ! grep -q "touchscreen@${TOUCH_REG#0x}" "$DTS" 2>/dev/null; then
 	firmware-name = "gsl1680-q8.fw";
 	touchscreen-size-x = <800>;
 	touchscreen-size-y = <480>;
+	/* silead 驱动只认 vddio-supply / avdd-supply，不认 power-gpios。
+	 * 触摸芯片供电脚是 PB3，用固定稳压器把它拉高，芯片才会在 I2C 上应答。 */
+	vddio-supply = <&reg_touch>;
+	avdd-supply = <&reg_touch>;
 	status = "okay";
+};
+
+/* 触摸芯片供电：PB3 (pio 1, pin 3)，2.8V 常开 */
+reg_touch: regulator-touch {
+	compatible = "regulator-fixed";
+	regulator-name = "vdd-touch";
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+	gpio = <&pio 1 3 0>;
+	enable-active-high;
+	regulator-always-on;
+	startup-delay-us = <10000>;
 };
 
 /*
@@ -237,8 +253,10 @@ EOF
     apt-get update -qq
     # 桌面极简：Xorg + openbox + 轻量浏览器，不加 recommends 控制体积
     apt-get install -y --no-install-recommends \
-      xserver-xorg xserver-xorg-input-libinput xinit openbox \
-      xterm netsurf-gtk fonts-noto-cjk fonts-dejavu-core \
+      xserver-xorg xserver-xorg-input-libinput xserver-xorg-input-evdev \
+      xserver-xorg-video-fbdev xserver-xorg-legacy x11-xserver-utils \
+      xinit openbox obconf tint2 xterm \
+      netsurf-gtk fonts-noto-cjk fonts-dejavu-core \
       wpasupplicant wireless-tools iw net-tools \
       sudo nano htop alsa-utils \
       firmware-realtek firmware-ralink
@@ -470,13 +488,103 @@ echo "=================================================="
 INFO
     chmod +x /etc/profile.d/00-a13-info.sh
 
-    # xinit：登录后直接进 openbox
+    # X 配置：simpledrm 提供 /dev/fb0，用 fbdev 驱动；关掉所有息屏/DPMS，避免黑屏
+    mkdir -p /etc/X11/xorg.conf.d
+    cat > /etc/X11/xorg.conf <<"XCONF"
+Section "Device"
+    Identifier  "Framebuffer"
+    Driver      "fbdev"
+    Option      "fbdev"     "/dev/fb0"
+    Option      "ShadowFB"  "true"
+EndSection
+
+Section "Screen"
+    Identifier  "Screen0"
+    Device      "Framebuffer"
+    DefaultDepth 24
+EndSection
+
+Section "ServerFlags"
+    Option "BlankTime"   "0"
+    Option "StandbyTime" "0"
+    Option "SuspendTime" "0"
+    Option "OffTime"     "0"
+    Option "DontZap"     "false"
+EndSection
+
+Section "ServerLayout"
+    Identifier  "Layout0"
+    Screen      "Screen0"
+EndSection
+XCONF
+
+    # 允许从 tty 以 root 启动 X
+    cat > /etc/X11/Xwrapper.config <<"XWRAP"
+allowed_users=anybody
+needs_root_rights=yes
+XWRAP
+
+    # xinit：登录后直接进 openbox 桌面（深色底 + 任务栏 + 终端 + 提示）
     cat > /root/.xinitrc <<"XINIT"
 #!/bin/sh
 xset s off
-exec openbox-session
+xset s noblank
+xset -dpms
+xsetroot -solid "#1b2735" 2>/dev/null
+# 任务栏（含时钟、任务列表、桌面切换）
+tint2 >/dev/null 2>&1 &
+# 一个终端窗口，保证屏幕上一定有东西可看可点
+xterm -fa Monospace -fs 11 -geometry 100x28+10+40 \
+      -T "A13 Linux" -e /etc/a13-welcome.sh &
+exec openbox
 XINIT
     chmod +x /root/.xinitrc
+
+    # 桌面欢迎/自检窗口内容
+    cat > /etc/a13-welcome.sh <<"WELC"
+#!/bin/sh
+MEM=$(free -m 2>/dev/null | sed -n 2p | tr -s " " | cut -d" " -f2,4)
+echo "================================================"
+echo "        A13 Linux 桌面已启动"
+echo "================================================"
+echo ""
+echo " 触摸:  $(ls /dev/input/event* 2>/dev/null | wc -l) 个输入设备"
+echo "        $(dmesg 2>/dev/null | grep -ci silead) 条 silead 记录"
+echo " 背光:  $(cat /sys/class/backlight/*/brightness 2>/dev/null)/$(cat /sys/class/backlight/*/max_brightness 2>/dev/null)"
+echo " 内存(MB): $MEM"
+echo " 网络:  $(ip -4 addr show 2>/dev/null | grep "inet " | cut -d" " -f6 | tr "\n" " ")"
+echo ""
+echo " 右键桌面 = 菜单（浏览器 / 终端 / 关机）"
+echo " 触摸若不能用，插 USB 鼠标（micro-USB 已设为 host 模式）"
+echo "================================================"
+echo ""
+exec sh
+WELC
+    chmod +x /etc/a13-welcome.sh
+
+    # 登录 shell 也把 /etc/profile 读一遍（图形启动逻辑在 profile.d/99 里）
+    cat > /root/.bash_profile <<"BPROF"
+[ -f /etc/profile ] && . /etc/profile
+[ -f /root/.bashrc ] && . /root/.bashrc
+BPROF
+    chmod +x /root/.bash_profile
+
+    # 兜底：登录 tty1 自动进图形界面（bash 登录时 /etc/profile 一定先被读）
+    cat > /etc/profile.d/99-autostart-x.sh <<"AXS"
+#!/bin/sh
+if [ -z "$DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ] && [ -z "$A13_X_TRIED" ]; then
+  export A13_X_TRIED=1
+  mkdir -p /mnt/boot 2>/dev/null
+  mount -t vfat -o rw /dev/mmcblk0p1 /mnt/boot 2>/dev/null
+  echo "===== startx $(date) =====" >> /mnt/boot/xorg.log 2>&1
+  startx -- -logverbose 3 >> /mnt/boot/xorg.log 2>&1
+  echo "===== startx exited code=$? =====" >> /mnt/boot/xorg.log 2>&1
+  sync
+  # X 退出后停在这里，别把控制台刷掉
+  exec sh -c "cat /mnt/boot/xorg.log | tail -40; exec sh"
+fi
+AXS
+    chmod +x /etc/profile.d/99-autostart-x.sh
 
     # openbox 右键菜单：浏览器 + 终端
     mkdir -p /root/.config/openbox
@@ -508,6 +616,14 @@ MENU
   fi
   if [ ! -f "$RFS/usr/local/bin/fixdisplay.sh" ]; then
     echo "!! fixdisplay.sh 缺失"
+    exit 1
+  fi
+  if [ ! -f "$RFS/etc/X11/xorg.conf" ]; then
+    echo "!! xorg.conf 缺失，图形界面起不来"
+    exit 1
+  fi
+  if [ ! -x "$RFS/etc/profile.d/99-autostart-x.sh" ]; then
+    echo "!! 自动启动图形界面的脚本缺失"
     exit 1
   fi
   echo "==> rootfs 配置校验通过"
