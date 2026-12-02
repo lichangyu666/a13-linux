@@ -344,13 +344,12 @@ DLSH
     cat > /etc/systemd/system/dumplog.service <<"DLOG"
 [Unit]
 Description=Dump boot log to FAT boot partition
-After=local-fs.target fixdisplay.service
-Wants=fixdisplay.service
-Before=getty@tty1.service
+After=local-fs.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStartPre=/bin/sleep 6
+TimeoutStartSec=60
+ExecStartPre=/bin/sleep 4
 ExecStart=/usr/local/bin/dumplog.sh
 [Install]
 WantedBy=multi-user.target
@@ -359,100 +358,87 @@ DLOG
     ln -sf /etc/systemd/system/dumplog.service /etc/systemd/system/multi-user.target.wants/dumplog.service
 
     # 强制点亮屏幕 + 背光（针对 pwm-backlight 在 A13 上误关背光的内核已知缺陷）
+    # 点亮流程：屏供电(AXP GPIO0) + 背光使能(AXP GPIO1) + 背光 PWM 扫值
     cat > /usr/local/bin/fixdisplay.sh <<"FDSH"
 #!/bin/sh
-# A13 Q8 平板显示/背光修复 + 硬件上电
-# 背景：dmesg 显示 simpledrm + fbcon 已工作（100x30），但背光链路静默
-#      -> 说明内核确实接上了屏，问题只在背光使能/PWM 输出
-
+# A13 Q8 平板点亮脚本。所有结果写进 FAT 启动分区，Windows 上可直接读。
 mkdir -p /mnt/fix
-mount -t vfat -o rw /dev/mmcblk0p1 /mnt/fix 2>/dev/null
-LOG=/mnt/fix/fixdisplay.log
+if mount -t vfat -o rw /dev/mmcblk0p1 /mnt/fix 2>/dev/null; then
+  exec >>/mnt/fix/fixdisplay.log 2>&1
+else
+  exec >/dev/null 2>&1
+fi
 
-{
 echo ""
 echo "===== fixdisplay $(date) ====="
 
 # 0) 解除 framebuffer 空白
 for f in /sys/class/graphics/fb*/blank; do
-  [ -e "$f" ] && echo 0 > "$f" 2>/dev/null
+  [ -e "$f" ] && echo 0 > "$f"
 done
 
-# 1) 记录修改前状态
-echo "--- before ---"
-for b in /sys/class/backlight/*/; do
-  [ -d "$b" ] || continue
-  echo "dev=$b"
-  for f in brightness actual_brightness max_brightness bl_power; do
-    [ -f "$b/$f" ] && echo "  $f=$(cat "$b/$f" 2>/dev/null)"
-  done
-done
+# 1) 把屏刷成白色：只要背光通，整块屏就是白的，肉眼一眼能判断
+if [ -c /dev/fb0 ]; then
+  dd if=/dev/zero bs=1536000 count=1 2>/dev/null | tr "\000" "\377" > /dev/fb0 2>/dev/null
+  echo "fb0 已刷白"
+fi
 
-# 2) 解除 bl_power 关闭态，并把亮度拉满（内核 bug 198823 的解法）
-for b in /sys/class/backlight/*/; do
-  [ -d "$b" ] || continue
-  if echo 0 > "$b/bl_power" 2>/dev/null; then echo "  bl_power:=0 ok"; else echo "  bl_power:=0 FAIL"; fi
-  M=$(cat "$b/max_brightness" 2>/dev/null)
-  if [ -n "$M" ]; then
-    if echo "$M" > "$b/brightness" 2>/dev/null; then echo "  brightness:=$M ok"; else echo "  brightness:=$M FAIL"; fi
+# 2) AXP209 的 GPIO：0 = 屏幕供电，1 = 背光使能，都拉高
+AXPBASE=""
+for gc in /sys/class/gpio/gpiochip*; do
+  if [ "$(cat "$gc/label" 2>/dev/null)" = "axp20x-gpio" ]; then
+    AXPBASE=$(cat "$gc/base" 2>/dev/null)
   fi
 done
+echo "axp20x-gpio base=$AXPBASE"
+if [ -n "$AXPBASE" ]; then
+  for off in 0 1; do
+    n=$((AXPBASE + off))
+    echo $n > /sys/class/gpio/export 2>/dev/null
+    echo out > /sys/class/gpio/gpio$n/direction 2>/dev/null
+    echo 1 > /sys/class/gpio/gpio$n/value 2>/dev/null
+    echo "  AXP GPIO$off (line $n) value=$(cat /sys/class/gpio/gpio$n/value 2>/dev/null)"
+  done
+fi
 
-# 3) 复查
-echo "--- after ---"
+# 3) 背光：解除关闭态，再逐个亮度值试一遍（极性不确定，全试）
+BL=""
 for b in /sys/class/backlight/*/; do
-  [ -d "$b" ] || continue
-  for f in brightness actual_brightness max_brightness bl_power; do
-    [ -f "$b/$f" ] && echo "  $f=$(cat "$b/$f" 2>/dev/null)"
-  done
+  [ -d "$b" ] && BL="$b" && break
 done
-
-# 4) 兜底：直接驱动 PWM0（PB2）。该面板极性为 INVERTED，duty=0 才是最亮
-echo "--- pwm direct ---"
-ls -l /sys/class/pwm/ 2>&1
-for chip in /sys/class/pwm/pwmchip*; do
-  [ -d "$chip" ] || continue
-  echo 0 > "$chip/export" 2>/dev/null
-  for pw in "$chip"/pwm*; do
-    [ -d "$pw" ] || continue
-    echo "pwm=$pw"
-    [ -f "$pw/polarity" ] && echo inversed > "$pw/polarity" 2>/dev/null
-    echo 50000 > "$pw/period" 2>/dev/null
-    echo 0 > "$pw/duty_cycle" 2>/dev/null
-    echo 1 > "$pw/enable" 2>/dev/null
-    for f in period duty_cycle polarity enable; do
-      [ -f "$pw/$f" ] && echo "  $f=$(cat "$pw/$f" 2>/dev/null)"
+if [ -n "$BL" ]; then
+  MAX=$(cat "$BL/max_brightness" 2>/dev/null)
+  echo "backlight=$BL max=$MAX"
+  echo 0 > "$BL/bl_power" 2>/dev/null
+  if [ ! -f /tmp/.a13_sweep ]; then
+    v=0
+    while [ "$v" -le 10 ]; do
+      if [ -n "$MAX" ] && [ "$v" -le "$MAX" ]; then
+        echo "$v" > "$BL/brightness" 2>/dev/null
+        echo "  try brightness=$v actual=$(cat "$BL/actual_brightness" 2>/dev/null)"
+        sleep 1
+      fi
+      v=$((v + 1))
     done
-  done
-done
-
-# 5) 触摸供电上电：PB3，pio base + 35
-echo "--- gpiochips ---"
-for gc in /sys/class/gpio/gpiochip*; do
-  [ -f "$gc/label" ] || continue
-  echo "$gc label=$(cat $gc/label 2>/dev/null) base=$(cat $gc/base 2>/dev/null)"
-done
-BASE=""
-for gc in /sys/class/gpio/gpiochip*; do
-  L=$(cat "$gc/label" 2>/dev/null)
-  case "$L" in
-    *1c20800*) BASE=$(cat "$gc/base" 2>/dev/null); break ;;
-  esac
-done
-if [ -n "$BASE" ]; then
-  N=$((BASE+35))
-  echo "pio base=$BASE PB3=gpio$N"
-  echo $N > /sys/class/gpio/export 2>/dev/null && echo "  export ok" || echo "  export fail"
-  echo out > /sys/class/gpio/gpio$N/direction 2>/dev/null
-  echo 1 > /sys/class/gpio/gpio$N/value 2>/dev/null
-  echo "  PB3 value=$(cat /sys/class/gpio/gpio$N/value 2>/dev/null)"
+    touch /tmp/.a13_sweep
+  fi
+  # 取中值：无论 PWM 极性是哪种，中值都能看到中等亮度
+  MID=5
+  [ -n "$MAX" ] && MID=$((MAX / 2))
+  echo "$MID" > "$BL/brightness" 2>/dev/null
+  echo "  最终 brightness=$(cat "$BL/brightness" 2>/dev/null)/$MAX bl_power=$(cat "$BL/bl_power" 2>/dev/null)"
 else
-  echo "pio gpiochip NOT found"
+  echo "没有背光设备"
+fi
+
+# 4) 最后再确认 AXP GPIO1 是高（pwm-backlight 可能重新申请过这个脚）
+if [ -n "$AXPBASE" ]; then
+  n=$((AXPBASE + 1))
+  echo 1 > /sys/class/gpio/gpio$n/value 2>/dev/null
+  echo "  最终 AXP GPIO1 value=$(cat /sys/class/gpio/gpio$n/value 2>/dev/null)"
 fi
 
 echo "===== end ====="
-} >> "$LOG" 2>&1
-
 sync
 umount /mnt/fix 2>/dev/null
 exit 0
@@ -463,13 +449,13 @@ FDSH
 [Unit]
 Description=Force framebuffer on and backlight max
 After=sysinit.target local-fs.target
-Before=getty@tty1.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+TimeoutStartSec=120
 ExecStart=/usr/local/bin/fixdisplay.sh
-# 背光设备可能比本服务更晚注册，开机头十几秒内反复补几次
-ExecStartPost=/bin/sh -c "/usr/local/bin/fixdisplay.sh; sleep 3; /usr/local/bin/fixdisplay.sh; sleep 5; /usr/local/bin/fixdisplay.sh"
+# 背光设备可能比本服务更晚注册，十几秒后再补一次
+ExecStartPost=/bin/sh -c "sleep 12; /usr/local/bin/fixdisplay.sh"
 [Install]
 WantedBy=multi-user.target
 FDSP
