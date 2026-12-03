@@ -359,9 +359,11 @@ DLOG
 
     # 强制点亮屏幕 + 背光（针对 pwm-backlight 在 A13 上误关背光的内核已知缺陷）
     # 点亮流程：屏供电(AXP GPIO0) + 背光使能(AXP GPIO1) + 背光 PWM 扫值
+    # 点亮流程：屏供电(AXP GPIO0) + 背光使能(AXP GPIO1) + 低亮度常亮
+    # 注意：这台机器背光电流一大就整机掉电（PMIC 保护），所以绝不高亮度、绝不扫值
     cat > /usr/local/bin/fixdisplay.sh <<"FDSH"
 #!/bin/sh
-# A13 Q8 平板点亮脚本。所有结果写进 FAT 启动分区，Windows 上可直接读。
+# A13 Q8 平板点亮脚本（低功耗版）。结果写进 FAT 启动分区，Windows 上可直接读。
 mkdir -p /mnt/fix
 if mount -t vfat -o rw /dev/mmcblk0p1 /mnt/fix 2>/dev/null; then
   exec >>/mnt/fix/fixdisplay.log 2>&1
@@ -372,16 +374,21 @@ fi
 echo ""
 echo "===== fixdisplay $(date) ====="
 
-# 0) 解除 framebuffer 空白
+# 0) 解除 framebuffer 空白（不做白屏测试：白屏是全像素点亮，电流最大）
 for f in /sys/class/graphics/fb*/blank; do
   [ -e "$f" ] && echo 0 > "$f"
 done
 
-# 1) 把屏刷成白色：只要背光通，整块屏就是白的，肉眼一眼能判断
-if [ -c /dev/fb0 ]; then
-  dd if=/dev/zero bs=1536000 count=1 2>/dev/null | tr "\000" "\377" > /dev/fb0 2>/dev/null
-  echo "fb0 已刷白"
-fi
+# 1) 电源状态（判断是不是电池撑不住）
+echo "--- power ---"
+for ps in /sys/class/power_supply/*/; do
+  [ -d "$ps" ] || continue
+  n=$(cat "$ps/name" 2>/dev/null)
+  echo "  $n type=$(cat "$ps/type" 2>/dev/null) online=$(cat "$ps/online" 2>/dev/null) status=$(cat "$ps/status" 2>/dev/null) capacity=$(cat "$ps/capacity" 2>/dev/null)"
+  for f in voltage_now voltage_min_design current_now power_now health; do
+    [ -f "$ps/$f" ] && echo "    $f=$(cat "$ps/$f" 2>/dev/null)"
+  done
+done
 
 # 2) AXP209 的 GPIO：0 = 屏幕供电，1 = 背光使能，都拉高
 AXPBASE=""
@@ -401,32 +408,18 @@ if [ -n "$AXPBASE" ]; then
   done
 fi
 
-# 3) 背光：解除关闭态，再逐个亮度值试一遍（极性不确定，全试）
+# 3) 背光：只给低亮度。实测 3 级(30%)就会整机掉电，所以固定 2 级(约 20%)
 BL=""
 for b in /sys/class/backlight/*/; do
   [ -d "$b" ] && BL="$b" && break
 done
 if [ -n "$BL" ]; then
   MAX=$(cat "$BL/max_brightness" 2>/dev/null)
-  echo "backlight=$BL max=$MAX"
+  SAFE=2
+  [ -n "$MAX" ] && [ "$SAFE" -gt "$MAX" ] && SAFE=$MAX
   echo 0 > "$BL/bl_power" 2>/dev/null
-  if [ ! -f /tmp/.a13_sweep ]; then
-    v=0
-    while [ "$v" -le 10 ]; do
-      if [ -n "$MAX" ] && [ "$v" -le "$MAX" ]; then
-        echo "$v" > "$BL/brightness" 2>/dev/null
-        echo "  try brightness=$v actual=$(cat "$BL/actual_brightness" 2>/dev/null)"
-        sleep 1
-      fi
-      v=$((v + 1))
-    done
-    touch /tmp/.a13_sweep
-  fi
-  # 取中值：无论 PWM 极性是哪种，中值都能看到中等亮度
-  MID=5
-  [ -n "$MAX" ] && MID=$((MAX / 2))
-  echo "$MID" > "$BL/brightness" 2>/dev/null
-  echo "  最终 brightness=$(cat "$BL/brightness" 2>/dev/null)/$MAX bl_power=$(cat "$BL/bl_power" 2>/dev/null)"
+  echo "$SAFE" > "$BL/brightness" 2>/dev/null
+  echo "backlight=$BL max=$MAX set=$SAFE actual=$(cat "$BL/actual_brightness" 2>/dev/null) bl_power=$(cat "$BL/bl_power" 2>/dev/null)"
 else
   echo "没有背光设备"
 fi
@@ -444,6 +437,25 @@ umount /mnt/fix 2>/dev/null
 exit 0
 FDSH
     chmod +x /usr/local/bin/fixdisplay.sh
+
+    # 桌面上的亮度调节：一次只动一级，方便找出这台机器的稳定上限
+    cat > /usr/local/bin/bl.sh <<"BLSH"
+#!/bin/sh
+BL=/sys/class/backlight/backlight
+[ -d "$BL" ] || exit 0
+CUR=$(cat "$BL/brightness" 2>/dev/null)
+MAX=$(cat "$BL/max_brightness" 2>/dev/null)
+[ -n "$MAX" ] || MAX=10
+case "$1" in
+  +) [ "$CUR" -lt "$MAX" ] && CUR=$((CUR + 1)) ;;
+  -) [ "$CUR" -gt 1 ] && CUR=$((CUR - 1)) ;;
+  *) CUR=2 ;;
+esac
+echo 0 > "$BL/bl_power" 2>/dev/null
+echo "$CUR" > "$BL/brightness" 2>/dev/null
+echo "亮度 = $CUR / $MAX"
+BLSH
+    chmod +x /usr/local/bin/bl.sh
 
     cat > /etc/systemd/system/fixdisplay.service <<"FDSP"
 [Unit]
@@ -527,7 +539,7 @@ xsetroot -solid "#1b2735" 2>/dev/null
 # 任务栏（含时钟、任务列表、桌面切换）
 tint2 >/dev/null 2>&1 &
 # 一个终端窗口，保证屏幕上一定有东西可看可点
-xterm -fa Monospace -fs 11 -geometry 100x28+10+40 \
+xterm -fa Monospace -fs 10 -geometry 96x26+8+30 -bg "#0d141c" -fg "#c9d6e3" \
       -T "A13 Linux" -e /etc/a13-welcome.sh &
 exec openbox
 XINIT
@@ -587,6 +599,9 @@ AXS
 <menu id="root-menu" label="A13">
   <item label="浏览器 NetSurf"><action name="Execute"><execute>netsurf-gtk</execute></action></item>
   <item label="终端"><action name="Execute"><execute>xterm</execute></action></item>
+  <separator/>
+  <item label="亮度 +"><action name="Execute"><execute>/usr/local/bin/bl.sh +</execute></action></item>
+  <item label="亮度 -"><action name="Execute"><execute>/usr/local/bin/bl.sh -</execute></action></item>
   <separator/>
   <item label="重启"><action name="Execute"><execute>systemctl reboot</execute></action></item>
   <item label="关机"><action name="Execute"><execute>systemctl poweroff</execute></action></item>
