@@ -91,6 +91,7 @@ scripts/config --enable CONFIG_PWM_SUN4I
 scripts/config --enable CONFIG_REGULATOR_AXP20X
 scripts/config --enable CONFIG_GPIO_AXP20X
 scripts/config --enable CONFIG_FB_SIMPLE
+scripts/config --enable CONFIG_I2C_CHARDEV
 scripts/config --enable CONFIG_MMC_SUNXI
 scripts/config --enable CONFIG_RTL8XXXU
 # --- USB 控制器（dmesg 显示完全没有 ehci/ohci/musb probe，WiFi 和鼠标都靠它）---
@@ -202,15 +203,19 @@ if ! grep -q "touchscreen@${TOUCH_REG#0x}" "$DTS" 2>/dev/null; then
 	status = "okay";
 };
 
-/*
- * 关键改动：删掉背光的 enable-gpios。
- * 该脚是 AXP209 的 GPIO1，U-Boot 已经把它拉高、背光是亮的（用户看到过白屏）。
- * 但 pwm-backlight 驱动接管后会按自己的逻辑重新驱动这个脚，
- * 而 AXP209 的 GPIO 方向/功能位在 6.x 内核上经常配不对，结果就是背光整片熄灭。
- * 让内核完全不碰它，U-Boot 点亮的状态就能保持住。
- */
+/* 背光默认亮度压到 2 级：这台机器背光电流一大就整机掉电 */
 &backlight {
-	/delete-property/ enable-gpios;
+	default-brightness-level = <2>;
+};
+
+/*
+ * 关键：Q8 的 dts 只打开了 be0 和 tcon0，漏了前端 fe0。
+ * display-engine 的 pipeline 指向 fe0，fe0 关着 -> sun4i-drm never probes
+ * -> panel-simple 不会 prepare -> AXP GPIO0（屏供电）一直是低电平 -> 黑屏。
+ * 打开 fe0，DRM 才能绑定，面板才会真正上电。
+ */
+&fe0 {
+	status = "okay";
 };
 
 /* --- micro-USB 从 OTG 改成 host，才能给外接鼠标/键盘供电 --- */
@@ -264,7 +269,7 @@ EOF
       xserver-xorg-video-fbdev xserver-xorg-legacy x11-xserver-utils \
       xinit openbox obconf tint2 xterm \
       netsurf-gtk fonts-noto-cjk fonts-dejavu-core \
-      wpasupplicant wireless-tools iw net-tools \
+      wpasupplicant wireless-tools iw net-tools i2c-tools \
       sudo nano htop alsa-utils \
       firmware-realtek firmware-ralink
     apt-get clean
@@ -424,7 +429,20 @@ else
   echo "没有背光设备"
 fi
 
-# 4) 最后再确认 AXP GPIO1 是高（pwm-backlight 可能重新申请过这个脚）
+# 4) 兜底：直接写 AXP209 寄存器把 GPIO0 设成"输出高"（= 屏供电）
+#    AXP209 在 i2c-0，地址 0x34；寄存器 0x90 bits[2:0] : 0=输出低 1=输出高 2=输入
+if [ -e /dev/i2c-0 ] && command -v i2cget >/dev/null 2>&1; then
+  OLD=$(i2cget -y 0 0x34 0x90 2>/dev/null)
+  if [ -n "$OLD" ]; then
+    NEW=$(printf "0x%02x" $(( (OLD & 0xf8) | 0x01 )))
+    i2cset -y 0 0x34 0x90 $NEW 2>/dev/null
+    echo "AXP 0x90: $OLD -> $(i2cget -y 0 0x34 0x90 2>/dev/null) (目标 $NEW)"
+  else
+    echo "AXP 0x90 读不到"
+  fi
+fi
+
+# 5) 最后再确认 AXP GPIO1 是高（pwm-backlight 可能重新申请过这个脚）
 if [ -n "$AXPBASE" ]; then
   n=$((AXPBASE + 1))
   echo 1 > /sys/class/gpio/gpio$n/value 2>/dev/null
