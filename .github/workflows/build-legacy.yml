@@ -1,0 +1,39 @@
+name: Build A13 Legacy 3.4
+
+on:
+  push:
+    paths:
+      - 'legacy/**'
+      - '.github/workflows/build-legacy.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 在 Ubuntu 14.04 容器里编译 legacy 内核
+        run: |
+          set -e
+          docker run --rm -v "$PWD":/src -w /src ubuntu:14.04 bash -c '
+            set -e
+            sed -i "s|http://archive.ubuntu.com|http://old-releases.ubuntu.com|g; s|http://security.ubuntu.com|http://old-releases.ubuntu.com|g; s|http://extras.ubuntu.com|http://old-releases.ubuntu.com|g" /etc/apt/sources.list
+            apt-get update -qq || apt-get update
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+              build-essential gcc-arm-linux-gnueabihf make bc cpio \
+              u-boot-tools dosfstools mtools parted xz-utils curl ca-certificates \
+              libncurses5-dev python2.7
+            arm-linux-gnueabihf-gcc --version | head -1
+            bash legacy/build-legacy.sh
+          '
+
+      - name: 产物清单
+        run: ls -lh out/ || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: a13-legacy-test
+          path: |
+            out/a13-legacy-test.img.xz
+          if-no-files-found: error
