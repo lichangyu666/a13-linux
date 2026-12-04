@@ -218,6 +218,32 @@ if ! grep -q "touchscreen@${TOUCH_REG#0x}" "$DTS" 2>/dev/null; then
 	status = "okay";
 };
 
+/*
+ * 屏供电：AXP209 GPIO0。U-Boot 把它拉高、屏幕就亮（用户看到过白屏），
+ * 说明硬件通路没问题；但 panel-simple 只有在 DRM prepare 时才会拉高它，
+ * 而 DRM 又依赖 fe0/tcon/panel 全部就绪，任何一环不成 -> 屏永远没电。
+ * 这里改用"常开稳压器"直接接管这个脚：内核在开机阶段就会把它拉高，
+ * 完全不依赖显示驱动是否绑定成功。
+ */
+/ {
+	reg_lcd: regulator-lcd {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc-lcd";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&axp_gpio 0 0>;
+		enable-active-high;
+		regulator-always-on;
+		startup-delay-us = <20000>;
+	};
+};
+
+&panel {
+	/delete-property/ enable-gpios;
+	power-supply = <&reg_lcd>;
+	status = "okay";
+};
+
 /* --- micro-USB 从 OTG 改成 host，才能给外接鼠标/键盘供电 --- */
 &usb_otg {
 	dr_mode = "host";
