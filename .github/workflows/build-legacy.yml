@@ -19,11 +19,10 @@ jobs:
           docker run --rm -v "$PWD":/src -w /src debian:jessie bash -c '
             set -e
             echo "deb http://archive.debian.org/debian jessie main" > /etc/apt/sources.list
-            echo "deb http://archive.debian.org/debian jessie-updates main" >> /etc/apt/sources.list
             echo "deb http://archive.debian.org/debian-security jessie/updates main" >> /etc/apt/sources.list
             echo "Acquire::Check-Valid-Until false;" > /etc/apt/apt.conf.d/99nocheck
-            apt-get update -qq || apt-get update
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            apt-get -o Acquire::AllowInsecureRepositories=true update -qq || apt-get update || true
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --force-yes --allow-unauthenticated \
               build-essential gcc-arm-linux-gnueabihf make bc cpio \
               u-boot-tools dosfstools mtools parted xz-utils curl ca-certificates \
               libncurses5-dev python2.7
