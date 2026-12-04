@@ -3,6 +3,9 @@ name: Build A13 SD Image
 on:
   workflow_dispatch:
   push:
+    paths:
+      - 'build-sunxi.sh'
+      - '.github/workflows/build-a13.yml'
 
 jobs:
   build:
