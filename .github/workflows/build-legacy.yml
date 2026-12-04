@@ -13,12 +13,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 在 Ubuntu 14.04 容器里编译 legacy 内核
+      - name: 在 Debian jessie 容器里编译 legacy 内核（gcc 4.9）
         run: |
           set -e
-          docker run --rm -v "$PWD":/src -w /src ubuntu:14.04 bash -c '
+          docker run --rm -v "$PWD":/src -w /src debian:jessie bash -c '
             set -e
-            sed -i "s|http://archive.ubuntu.com|http://old-releases.ubuntu.com|g; s|http://security.ubuntu.com|http://old-releases.ubuntu.com|g; s|http://extras.ubuntu.com|http://old-releases.ubuntu.com|g" /etc/apt/sources.list
+            echo "deb http://archive.debian.org/debian jessie main" > /etc/apt/sources.list
+            echo "deb http://archive.debian.org/debian jessie-updates main" >> /etc/apt/sources.list
+            echo "deb http://archive.debian.org/debian-security jessie/updates main" >> /etc/apt/sources.list
+            echo "Acquire::Check-Valid-Until false;" > /etc/apt/apt.conf.d/99nocheck
             apt-get update -qq || apt-get update
             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
               build-essential gcc-arm-linux-gnueabihf make bc cpio \
