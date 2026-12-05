@@ -1,0 +1,25 @@
+name: Test Desktop Stack
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'test-desktop.sh'
+      - '.github/workflows/test-desktop.yml'
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装工具
+        run: |
+          for i in 1 2 3 4 5; do
+            sudo apt-get update -qq -o Acquire::Retries=5 -o Acquire::http::Timeout=30 || true
+            if sudo apt-get install -y --fix-missing -o Acquire::Retries=5 \
+                 debootstrap qemu-user-static xvfb x11-utils; then break; fi
+            sleep 10
+          done
+      - name: 运行桌面栈测试
+        run: sudo bash test-desktop.sh 2>&1
