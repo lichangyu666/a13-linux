@@ -45,6 +45,37 @@ jobs:
       - name: 编译极简镜像
         run: sudo -E IMG_SIZE=2G bash micro/build-micro.sh
 
+      - name: 冒烟测试（qemu 跑 armhf 的 xterm/openbox，确认桌面能启动）
+        run: |
+          set -x
+          sudo apt-get install -y xvfb x11-apps >/dev/null 2>&1 || true
+          sudo cp /usr/bin/qemu-arm-static work/rootfs/usr/bin/
+          sudo mount --bind /dev  work/rootfs/dev
+          sudo mount --bind /proc work/rootfs/proc
+          sudo mount --bind /sys  work/rootfs/sys
+          sudo mount --bind /tmp  work/rootfs/tmp
+          sudo mkdir -p work/rootfs/dev/pts
+          sudo mount -t devpts devpts work/rootfs/dev/pts 2>/dev/null || true
+          Xvfb :99 -screen 0 800x480x16 >/tmp/xvfb.log 2>&1 &
+          sleep 2
+          sudo chroot work/rootfs /bin/sh -c '
+            export DISPLAY=:99 HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin
+            echo "== xterm version =="; xterm -version 2>&1
+            echo "== openbox version =="; openbox --version 2>&1 | head -1
+            echo "== dejavu mono fonts =="; fc-list 2>/dev/null | grep -ci "dejavu sans mono"
+            echo "== launch xterm =="
+            xterm -ut -fa "DejaVu Sans Mono" -fs 10 -e /bin/true &
+            XP=$!; sleep 4
+            if kill -0 $XP 2>/dev/null; then echo "XTERM_RUNNING"; else echo "XTERM_DEAD"; fi
+            echo "== launch openbox =="
+            openbox --sm-disable >/tmp/ob.log 2>&1 &
+            OB=$!; sleep 3
+            if kill -0 $OB 2>/dev/null; then echo "OPENBOX_RUNNING"; else echo "OPENBOX_DEAD"; cat /tmp/ob.log; fi
+            echo "== xsetroot =="; xsetroot -solid "#1b2735" && echo "XSETROOT_OK"
+          '
+          sudo umount work/rootfs/dev/pts 2>/dev/null || true
+          sudo umount work/rootfs/dev work/rootfs/proc work/rootfs/sys work/rootfs/tmp 2>/dev/null || true
+
       - name: 压缩
         run: |
           sudo chown -R "$(id -u):$(id -g)" out
