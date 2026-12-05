@@ -478,7 +478,7 @@ cp "$WORK/zImage"                       "$WORK/mnt-boot/"
 cp "$WORK/sun5i-a13-q8-tablet.dtb"      "$WORK/mnt-boot/"
 
 cat > "$WORK/mnt-boot/boot.cmd" <<'EOF'
-setenv bootargs console=tty0 console=ttyS0,115200 root=/dev/mmcblk0p2 rootwait rw init=/a13boot loglevel=7 consoleblank=0 panic=10 vt.global_cursor_default=1
+setenv bootargs console=tty0 console=ttyS0,115200 root=/dev/mmcblk0p2 rootwait rw init=/a13boot loglevel=7 consoleblank=0 panic=10 vt.global_cursor_default=1 clk_ignore_unused pd_ignore_unused keep_bootcon
 load mmc 0:1 0x43000000 sun5i-a13-q8-tablet.dtb
 load mmc 0:1 0x42000000 zImage
 bootz 0x42000000 - 0x43000000
