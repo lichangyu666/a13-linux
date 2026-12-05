@@ -1,0 +1,61 @@
+name: Build A13 Micro Image
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'micro/build-micro.sh'
+      - '.github/workflows/build-micro.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装编译工具
+        run: |
+          set -u
+          PKGS="build-essential git bison flex libssl-dev libgnutls28-dev bc device-tree-compiler swig python3-dev python3-setuptools gcc-arm-linux-gnueabihf u-boot-tools debootstrap qemu-user-static parted dosfstools e2fsprogs rsync wget xz-utils"
+          ok=0
+          for i in 1 2 3 4 5 6; do
+            echo "===== apt 尝试 $i ====="
+            sudo apt-get update -qq \
+              -o Acquire::Retries=5 \
+              -o Acquire::http::Timeout=30 \
+              -o Acquire::https::Timeout=30 || true
+            if sudo apt-get install -y --fix-missing \
+                 -o Acquire::Retries=5 \
+                 -o Acquire::http::Timeout=30 \
+                 -o Acquire::https::Timeout=30 $PKGS; then
+              ok=1
+              break
+            fi
+            echo "第 $i 次失败，20 秒后重试"
+            sleep 20
+          done
+          if [ "$ok" != "1" ]; then echo "apt 安装反复失败"; exit 1; fi
+          for t in arm-linux-gnueabihf-gcc dtc mkimage debootstrap mkfs.ext4; do
+            if ! command -v "$t" >/dev/null 2>&1; then echo "缺少 $t"; exit 1; fi
+            echo "ok: $t"
+          done
+
+      - name: 编译极简镜像
+        run: sudo -E IMG_SIZE=2G bash micro/build-micro.sh
+
+      - name: 压缩
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" out
+          cd out
+          ls -lh
+          xz -T0 -6 -v micro-a13-sd.img
+          ls -lh
+
+      - name: 上传成品
+        uses: actions/upload-artifact@v4
+        with:
+          name: a13-micro-image
+          path: out/micro-a13-sd.img.xz
+          retention-days: 30
