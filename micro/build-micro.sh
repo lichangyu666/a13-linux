@@ -308,8 +308,9 @@ EOF
     apt-get update -qq
     apt-get install -y --no-install-recommends \
       xserver-xorg xserver-xorg-input-libinput xserver-xorg-video-fbdev \
-      xserver-xorg-legacy x11-xserver-utils xinit openbox tint2 xterm \
-      fonts-dejavu-core i2c-tools iproute2 ifupdown iw net-tools nano procps
+      xserver-xorg-legacy x11-xserver-utils xinit openbox xterm \
+      netsurf-gtk fonts-dejavu-core i2c-tools iproute2 ifupdown iw \
+      net-tools nano procps
     apt-get clean
     rm -rf /var/lib/apt/lists/*
     mkdir -p /root/.config/openbox /etc/X11/xorg.conf.d /mnt /run /tmp
@@ -339,26 +340,38 @@ mount -t tmpfs  tmpfs  /dev/shm 2>/dev/null
 mount -t tmpfs  tmpfs  /run     2>/dev/null
 mount -t tmpfs  tmpfs  /tmp     2>/dev/null
 
+# 512MB 内存太紧：用压缩内存当交换，跑图形界面时不容易卡死
+if command -v modprobe >/dev/null 2>&1 && modprobe zram 2>/dev/null; then
+  if [ -e /sys/block/zram0/disksize ]; then
+    echo 100M > /sys/block/zram0/disksize 2>/dev/null
+    if mkswap /dev/zram0 >/dev/null 2>&1; then
+      swapon /dev/zram0 2>/dev/null && echo "zram swap 已启用"
+    fi
+  fi
+fi
+
 # 解除 framebuffer 空白（内核若把 console 关掉，这一步把它拉回来）
 for f in /sys/class/graphics/fb*/blank; do
   [ -e "$f" ] && echo 0 > "$f" 2>/dev/null
 done
 
 # 诊断落盘：即使屏幕全黑，插回电脑也能从 FAT 分区读到
+FAT=no
 if mount -t vfat -o rw /dev/mmcblk0p1 /mnt 2>/dev/null; then
+  FAT=yes
   dmesg > /mnt/dmesg.txt 2>&1
   uname -a > /mnt/version.txt 2>&1
   free -m > /mnt/mem.txt 2>&1
   ls -l /sys/class/graphics /sys/class/backlight /sys/class/net > /mnt/sysdev.txt 2>&1
   for f in /sys/class/graphics/fb*/blank; do [ -e "$f" ] && echo "$f = $(cat "$f")" ; done > /mnt/fb.txt 2>&1
+  ls -l /dev/input/ > /mnt/input.txt 2>&1
   sync
-  umount /mnt
 fi
 
 clear
 echo ""
 echo "  ================================================"
-echo "     A13 极简系统已启动（无 systemd / 无桌面守护）"
+echo "     A13 极简系统已启动"
 echo "  ================================================"
 echo ""
 echo "  内核:   $(uname -r)"
@@ -368,14 +381,28 @@ echo "  背光:   $(cat /sys/class/backlight/*/brightness 2>/dev/null)/$(cat /sy
 echo "  网卡:   $(ls /sys/class/net | tr '\n' ' ')"
 echo "  输入:   $(ls /dev/input/event* 2>/dev/null | wc -l) 个设备"
 echo ""
-echo "  4 秒后尝试启动图形界面（失败会自动回到这个文字界面）"
+echo "  3 秒后进入图形界面（失败会回到这个文字界面）"
 echo ""
-sleep 4
+sleep 3
+
+# 关键修正：HOME 必须指向 /root。
+# 之前 init 继承的 HOME 是 "/"，startx 找不到 /root/.xinitrc，
+# 于是退回系统默认会话（Debian 默认会话里什么都没装）——
+# 结果就是"只有鼠标指针、桌面全空"。这里显式指定。
+export HOME=/root
+export XDG_CONFIG_HOME=/root/.config
+cd /root 2>/dev/null || cd /
+
 if [ -x /usr/bin/startx ]; then
-  startx >/dev/console 2>&1
+  startx /root/.xinitrc >/dev/console 2>&1
   echo ""
-  echo "  [图形界面已退出] 现在可用文字界面：输入 startx 重试"
+  echo "  [图形界面已退出] 输入 startx 可重试"
+  if [ "$FAT" = yes ]; then
+    cp /var/log/Xorg.0.log /mnt/xorg.log 2>/dev/null
+    sync
+  fi
 fi
+[ "$FAT" = yes ] && umount /mnt 2>/dev/null
 exec /bin/sh
 A13BOOT
   chmod +x "$RFS/a13boot"
@@ -417,18 +444,46 @@ XCONF
 
   cat > "$RFS/root/.xinitrc" <<'XINIT'
 #!/bin/sh
-xset s off
-xset -dpms
-xset s noblank
+# 关掉一切息屏/屏保
+xset s off      2>/dev/null
+xset -dpms      2>/dev/null
+xset s noblank  2>/dev/null
+
+# 深色桌面底
 xsetroot -solid "#1b2735" 2>/dev/null
-tint2 >/dev/null 2>&1 &
-xterm -fa Monospace -fs 10 -geometry 96x26+8+30 -bg "#0d141c" -fg "#c9d6e3" &
-exec openbox-session
+
+# 先起一个终端：不管窗口管理器成不成，屏幕上都一定有东西
+xterm -fa Monospace -fs 10 -geometry 92x24+8+30 \
+      -bg "#0d141c" -fg "#c9d6e3" -T "A13 终端" &
+sleep 1
+
+# 窗口管理器：标题栏、拖动窗口、右键菜单都靠它
+if command -v openbox >/dev/null 2>&1; then
+  exec openbox
+elif command -v twm >/dev/null 2>&1; then
+  exec twm
+else
+  wait
+fi
 XINIT
   chmod +x "$RFS/root/.xinitrc"
 
+  # 右键菜单：鼠标能用，这是唯一可靠的入口
+  cat > "$RFS/root/.config/openbox/menu.xml" <<'MENU'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu xmlns="http://openbox.org/3.4/menu">
+<menu id="root-menu" label="A13">
+  <item label="终端"><action name="Execute"><execute>xterm -fa Monospace -fs 10 -bg #0d141c -fg #c9d6e3</execute></action></item>
+  <item label="浏览器 (NetSurf)"><action name="Execute"><execute>netsurf-gtk</execute></action></item>
+  <separator/>
+  <item label="重启图形界面"><action name="Execute"><execute>pkill Xorg</execute></action></item>
+  <item label="关机"><action name="Execute"><execute>poweroff -f</execute></action></item>
+</menu>
+</openbox_menu>
+MENU
+
   # 哨兵
-  for f in a13boot etc/X11/xorg.conf root/.xinitrc; do
+  for f in a13boot etc/X11/xorg.conf root/.xinitrc root/.config/openbox/menu.xml; do
     [ -e "$RFS/$f" ] || { echo "!! rootfs 缺少 $f"; exit 1; }
   done
   [ -x "$RFS/a13boot" ] || { echo "!! a13boot 不可执行"; exit 1; }
