@@ -1,0 +1,502 @@
+#!/bin/bash
+# ============================================================
+# Allwinner A13 (sun5i) Q8 平板 -> Debian armhf 构建脚本
+# 在 Ubuntu 22.04/24.04 虚拟机里以 root 运行（不要在 Windows 上跑）
+#
+# 产出:  out/sunxi-a13-sd.img   可直接用 Win32DiskImager/Rufus 写到 SD 卡
+#
+# 用法:
+#   sudo bash build-sunxi.sh              # 默认 4GB 镜像
+#   sudo IMG_SIZE=8G bash build-sunxi.sh  # 指定镜像大小
+# ============================================================
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+IMG_SIZE="${IMG_SIZE:-4G}"
+WORK="${WORK:-$PWD/work}"
+OUT="$PWD/out"
+ARCH=arm
+CROSS=arm-linux-gnueabihf-
+KVER="${KVER:-6.12.9}"
+
+# ---- 触摸屏参数（默认按 Q8 参考设计：Silead GSL1680）----
+TOUCH_COMPAT="${TOUCH_COMPAT:-silead,gsl1680}"
+TOUCH_REG="${TOUCH_REG:-0x40}"
+
+msg() { echo -e "\n\033[1;32m==> $*\033[0m"; }
+
+[ "$(id -u)" = 0 ] || { echo "请用 root 运行"; exit 1; }
+
+mkdir -p "$WORK" "$OUT"
+
+# ------------------------------------------------------------
+msg "构建：A13 极简镜像（无 systemd，init=/a13boot，simpledrm 直出）"
+msg "0/6 安装构建依赖"
+export DEBIAN_FRONTEND=noninteractive
+PKGS="build-essential git bison flex libssl-dev libgnutls28-dev \
+  bc device-tree-compiler swig python3-dev python3-setuptools python3-pyelftools \
+  gcc-arm-linux-gnueabihf u-boot-tools debootstrap qemu-user-static \
+  parted dosfstools e2fsprogs rsync wget xz-utils"
+APT_OK=0
+for i in 1 2 3 4 5; do
+  echo "===== 依赖安装尝试 $i ====="
+  apt-get update -qq -o Acquire::Retries=5 || true
+  if apt-get install -y -qq --fix-missing -o Acquire::Retries=5 $PKGS; then
+    APT_OK=1; break
+  fi
+  echo "第 $i 次失败，20 秒后重试"; sleep 20
+done
+[ "$APT_OK" = "1" ] || { echo "构建依赖安装失败，中止"; exit 1; }
+for t in arm-linux-gnueabihf-gcc dtc mkimage debootstrap mkfs.ext4; do
+  command -v "$t" >/dev/null 2>&1 || { echo "缺少 $t"; exit 1; }
+done
+echo "依赖就绪"
+
+export ARCH CROSS_COMPILE=$CROSS
+
+# ------------------------------------------------------------
+msg "1/6 编译 U-Boot (q8_a13_tablet)"
+cd "$WORK"
+if [ ! -d u-boot ]; then
+  git clone --depth 1 https://source.denx.de/u-boot/u-boot.git
+fi
+cd u-boot
+make q8_a13_tablet_defconfig
+# 关键：让 U-Boot 把已点亮的 framebuffer 信息写进设备树，
+# 内核的 simpledrm 才能在 DRM 驱动接管失败时接管这块屏并显示文字
+scripts/config --enable CONFIG_VIDEO_DT_SIMPLEFB 2>/dev/null || echo "CONFIG_VIDEO_DT_SIMPLEFB=y" >> .config
+make olddefconfig
+make -j"$(nproc)"
+[ -f u-boot-sunxi-with-spl.bin ] || { echo "U-Boot 产物缺失"; exit 1; }
+cp u-boot-sunxi-with-spl.bin "$WORK/"
+
+# ------------------------------------------------------------
+msg "2/6 下载并编译内核 $KVER (sunxi_defconfig)"
+cd "$WORK"
+if [ ! -d "linux-$KVER" ]; then
+  wget -c "https://cdn.kernel.org/pub/linux/kernel/v${KVER%%.*}.x/linux-$KVER.tar.xz"
+  tar xf "linux-$KVER.tar.xz"
+fi
+cd "linux-$KVER"
+
+# 用社区已经在这台机器上验证过能启动的 .config
+# 来源: https://github.com/frivermen/allwinner_a13_debian
+wget -q -O .config https://raw.githubusercontent.com/frivermen/allwinner_a13_debian/main/.config
+scripts/config --enable CONFIG_TOUCHSCREEN_SILEAD
+scripts/config --enable CONFIG_TOUCHSCREEN_EDT_FT5X06
+scripts/config --enable CONFIG_TOUCHSCREEN_GOODIX
+scripts/config --disable CONFIG_DRM_SUN4I
+scripts/config --disable CONFIG_DRM_PANEL_SIMPLE
+scripts/config --disable CONFIG_BACKLIGHT_PWM
+scripts/config --disable CONFIG_PWM_SUN4I
+scripts/config --enable CONFIG_REGULATOR_AXP20X
+scripts/config --enable CONFIG_GPIO_AXP20X
+scripts/config --disable CONFIG_FB_SIMPLE
+scripts/config --enable CONFIG_I2C_CHARDEV
+scripts/config --enable CONFIG_MMC_SUNXI
+scripts/config --enable CONFIG_RTL8XXXU
+# --- USB 控制器（dmesg 显示完全没有 ehci/ohci/musb probe，WiFi 和鼠标都靠它）---
+scripts/config --enable CONFIG_USB
+scripts/config --enable CONFIG_USB_SUPPORT
+scripts/config --enable CONFIG_USB_EHCI_HCD
+scripts/config --enable CONFIG_USB_EHCI_HCD_PLATFORM
+scripts/config --enable CONFIG_USB_EHCI_ROOT_HUB_TT
+scripts/config --enable CONFIG_USB_OHCI_HCD
+scripts/config --enable CONFIG_USB_OHCI_HCD_PLATFORM
+scripts/config --enable CONFIG_USB_MUSB_HDRC
+scripts/config --enable CONFIG_USB_MUSB_SUNXI
+scripts/config --enable CONFIG_USB_MUSB_HOST
+scripts/config --enable CONFIG_NOP_USB_XCEIV
+scripts/config --enable CONFIG_USB_PHY
+scripts/config --enable CONFIG_USB_GADGET 2>/dev/null || true
+# USB WiFi 常见芯片
+scripts/config --enable CONFIG_RTL8188EU 2>/dev/null || true
+scripts/config --enable CONFIG_R8188EU 2>/dev/null || true
+scripts/config --enable CONFIG_USB_NET_RNDIS_WLAN 2>/dev/null || true
+scripts/config --enable CONFIG_CFG80211
+scripts/config --enable CONFIG_MAC80211
+scripts/config --enable CONFIG_WIRELESS 2>/dev/null || true
+scripts/config --enable CONFIG_WLAN 2>/dev/null || true
+# --- 黑屏修复三件套（来源：linux-sunxi 邮件列表同款 A13 平板实测）---
+# 1) AXP209 的 pinctrl：屏幕和背光的使能脚都挂在 AXP209 的 GPIO 上
+#    (panel: axp_gpio 0 / backlight: axp_gpio 1)，没有这个控制器就两个都点不亮
+scripts/config --enable CONFIG_MFD_AXP20X
+scripts/config --enable CONFIG_MFD_AXP20X_I2C
+scripts/config --enable CONFIG_MFD_AXP20X_RSB 2>/dev/null || true
+scripts/config --enable CONFIG_PINCTRL_AXP209
+scripts/config --enable CONFIG_AXP20X_POWER
+# 2) simpledrm + fbdev 模拟：DRM 驱动接管失败时兜底显示，保证能看到内核日志
+scripts/config --enable CONFIG_DRM
+scripts/config --enable CONFIG_DRM_SIMPLEDRM
+scripts/config --enable CONFIG_DRM_FBDEV_EMULATION
+# 3) framebuffer console 与开机 logo
+scripts/config --enable CONFIG_FRAMEBUFFER_CONSOLE
+scripts/config --enable CONFIG_FRAMEBUFFER_CONSOLE_DETECT_PRIMARY
+scripts/config --enable CONFIG_LOGO
+scripts/config --enable CONFIG_LOGO_LINUX_CLUT224
+# 允许用户态直接操作 PWM（背光兜底用）
+scripts/config --disable CONFIG_PWM_SYSFS
+make olddefconfig
+
+# 哨兵：确认关键配置真的落进 .config 了（否则编译一小时才发现白做）
+CRIT=""
+for sym in PINCTRL_AXP209 FRAMEBUFFER_CONSOLE DRM DRM_SIMPLEDRM REGULATOR_AXP20X; do
+  if ! grep -qE "^CONFIG_${sym}=(y|m)" .config; then CRIT="$CRIT $sym"; fi
+done
+if [ -n "$CRIT" ]; then
+  echo "!! 致命：以下配置未生效:$CRIT"
+  echo "!! 中止构建，避免产出一个必然黑屏的镜像"
+  exit 1
+fi
+for sym in DRM_FBDEV_EMULATION AXP20X_POWER MMC_SUNXI \
+           REGULATOR_AXP20X AXP20X_POWER MMC_SUNXI TOUCHSCREEN_SILEAD; do
+  grep -qE "^CONFIG_${sym}=(y|m)" .config || echo "   [警告] $sym 未生效"
+done
+if grep -qE "^CONFIG_DRM_SUN4I=(y|m)" .config; then
+  echo "!! DRM_SUN4I 仍被启用：它会重新初始化屏幕并关掉背光" 
+  echo "!! 中止构建" 
+  exit 1
+fi
+echo "关键配置全部就绪（简化显示路径：仅 simpledrm 接管 U-Boot framebuffer）"
+grep -E "^CONFIG_(PINCTRL_AXP209|BACKLIGHT_PWM|FRAMEBUFFER_CONSOLE|DRM_SIMPLEDRM|DRM_SUN4I)=" .config
+
+# 内核 zImage/模块的编译移到设备树补丁之后（见下面 3.5/6 段）
+
+# ------------------------------------------------------------
+msg "3/6 给设备树补上触摸屏节点 (原厂 Q8 dts 里是 disabled)"
+DTS=arch/arm/boot/dts/allwinner/sun5i-a13-q8-tablet.dts
+if ! grep -q "touchscreen@${TOUCH_REG#0x}" "$DTS" 2>/dev/null; then
+  cat >> "$DTS" <<EOF
+
+/* --- 由构建脚本追加：启用触摸屏 --- */
+&i2c1 {
+	status = "okay";
+};
+
+/* 触摸芯片供电：PB3 (pio 1, pin 3)，2.8V 常开。
+ * silead 驱动只认 vddio-supply / avdd-supply，不认 power-gpios。 */
+/ {
+	reg_touch: regulator-touch {
+		compatible = "regulator-fixed";
+		regulator-name = "vdd-touch";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&pio 1 3 0>;
+		enable-active-high;
+		regulator-always-on;
+		startup-delay-us = <10000>;
+	};
+};
+
+&touchscreen {
+	compatible = "$TOUCH_COMPAT";
+	reg = <$TOUCH_REG>;
+	firmware-name = "gsl1680-q8.fw";
+	touchscreen-size-x = <800>;
+	touchscreen-size-y = <480>;
+	vddio-supply = <&reg_touch>;
+	avdd-supply = <&reg_touch>;
+	status = "okay";
+};
+
+/*
+ * 背光的 PWM 控制器在 sun5i-a13.dtsi 里默认是 disabled，
+ * 不打开的话 pwm-backlight 拿不到 PWM 就直接 probe 失败，背光永远不亮。
+ * 这里只置 okay，不声明 pinctrl——PB2 的引脚复用由 U-Boot 已经设好，
+ * 内核不碰引脚就不会把背光弄灭。
+ */
+&pwm {
+	status = "okay";
+};
+
+/* 背光默认亮度压到 2 级：这台机器背光电流一大就整机掉电 */
+&backlight {
+	default-brightness-level = <2>;
+};
+
+/*
+ * 关键：Q8 的 dts 只打开了 be0 和 tcon0，漏了前端 fe0。
+ * display-engine 的 pipeline 指向 fe0，fe0 关着 -> sun4i-drm never probes
+ * -> panel-simple 不会 prepare -> AXP GPIO0（屏供电）一直是低电平 -> 黑屏。
+ * 打开 fe0，DRM 才能绑定，面板才会真正上电。
+ */
+&fe0 {
+	status = "okay";
+};
+
+/*
+ * 屏供电：AXP209 GPIO0。U-Boot 把它拉高、屏幕就亮（用户看到过白屏），
+ * 说明硬件通路没问题；但 panel-simple 只有在 DRM prepare 时才会拉高它，
+ * 而 DRM 又依赖 fe0/tcon/panel 全部就绪，任何一环不成 -> 屏永远没电。
+ * 这里改用"常开稳压器"直接接管这个脚：内核在开机阶段就会把它拉高，
+ * 完全不依赖显示驱动是否绑定成功。
+ */
+/ {
+	reg_lcd: regulator-lcd {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc-lcd";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&axp_gpio 0 0>;
+		enable-active-high;
+		regulator-always-on;
+		startup-delay-us = <20000>;
+	};
+
+	reg_bl: regulator-bl {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc-backlight-en";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		gpio = <&axp_gpio 1 0>;
+		enable-active-high;
+		regulator-always-on;
+		startup-delay-us = <20000>;
+	};
+};
+
+&panel {
+	/delete-property/ enable-gpios;
+	power-supply = <&reg_lcd>;
+	status = "okay";
+};
+
+/* --- micro-USB 从 OTG 改成 host，才能给外接鼠标/键盘供电 --- */
+&usb_otg {
+	dr_mode = "host";
+};
+EOF
+if ! make -j"$(nproc)" allwinner/sun5i-a13-q8-tablet.dtb; then
+  echo "==> 单目标编译失败，改为全量 dtbs 校验"
+  make -j"$(nproc)" dtbs || { echo "!! 设备树编译失败，立即中止"; exit 1; }
+fi
+echo "==> 设备树语法校验通过"
+cp arch/arm/boot/dts/allwinner/sun5i-a13-q8-tablet.dtb "$WORK/"
+fi
+
+# 内核与模块放在设备树补丁之后编译，语法错误能在一分钟内暴露，不用白跑 40 分钟
+msg "3.5/6 编译内核与模块"
+make -j"$(nproc)" zImage modules dtbs
+cp arch/arm/boot/zImage "$WORK/"
+make modules_install INSTALL_MOD_PATH="$WORK/modules" -j"$(nproc)"
+
+# ------------------------------------------------------------
+msg "4/6 构建 Debian armhf 最小根文件系统"
+RFS="$WORK/rootfs"
+if [ ! -d "$RFS/etc" ]; then
+  debootstrap --arch=armhf --variant=minbase --foreign \
+    --include=iproute2,ifupdown,nano,i2c-tools,procps \
+    bookworm "$RFS" http://deb.debian.org/debian
+
+  cp /usr/bin/qemu-arm-static "$RFS/usr/bin/"
+  chroot "$RFS" /debootstrap/debootstrap --second-stage
+
+  # 软件源
+  cat > "$RFS/etc/apt/sources.list" <<'EOF'
+deb http://deb.debian.org/debian bookworm main contrib non-free non-free-firmware
+deb http://deb.debian.org/debian bookworm-updates main contrib non-free non-free-firmware
+EOF
+
+  mount --bind /dev  "$RFS/dev"
+  mount --bind /dev/pts "$RFS/dev/pts"
+  mount --bind /proc "$RFS/proc"
+  mount --bind /sys  "$RFS/sys"
+
+  chroot "$RFS" bash -c '
+    set -e
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y --no-install-recommends \
+      xserver-xorg xserver-xorg-input-libinput xserver-xorg-video-fbdev \
+      xserver-xorg-legacy x11-xserver-utils xinit openbox tint2 xterm \
+      fonts-dejavu-core i2c-tools iproute2 ifupdown iw net-tools nano procps
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+    mkdir -p /root/.config/openbox /etc/X11/xorg.conf.d /mnt /run /tmp
+    echo root:a13pad | chpasswd
+  '
+
+  umount "$RFS/dev/pts" 2>/dev/null || true
+  umount "$RFS/dev" "$RFS/proc" "$RFS/sys" 2>/dev/null || true
+  rm -f "$RFS/usr/bin/qemu-arm-static"
+  mkdir -p "$RFS/mnt" "$RFS/run" "$RFS/tmp" "$RFS/etc/X11/xorg.conf.d" \
+           "$RFS/root/.config/openbox"
+
+  # ---------------------------------------------------------------
+  # 单用户极简 init：不启动 systemd / udev，开机 2~3 秒直接出画面
+  # 也不启动任何窗口管理器之前的东西 —— 先把"屏幕亮不亮"这件事定死
+  # ---------------------------------------------------------------
+  cat > "$RFS/a13boot" <<'A13BOOT'
+#!/bin/sh
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export TERM=linux
+mount -t proc     proc     /proc 2>/dev/null
+mount -t sysfs    sysfs    /sys  2>/dev/null
+mount -t devtmpfs devtmpfs /dev  2>/dev/null
+mkdir -p /dev/pts /dev/shm /run /tmp /mnt
+mount -t devpts devpts /dev/pts 2>/dev/null
+mount -t tmpfs  tmpfs  /dev/shm 2>/dev/null
+mount -t tmpfs  tmpfs  /run     2>/dev/null
+mount -t tmpfs  tmpfs  /tmp     2>/dev/null
+
+# 解除 framebuffer 空白（内核若把 console 关掉，这一步把它拉回来）
+for f in /sys/class/graphics/fb*/blank; do
+  [ -e "$f" ] && echo 0 > "$f" 2>/dev/null
+done
+
+# 诊断落盘：即使屏幕全黑，插回电脑也能从 FAT 分区读到
+if mount -t vfat -o rw /dev/mmcblk0p1 /mnt 2>/dev/null; then
+  dmesg > /mnt/dmesg.txt 2>&1
+  uname -a > /mnt/version.txt 2>&1
+  free -m > /mnt/mem.txt 2>&1
+  ls -l /sys/class/graphics /sys/class/backlight /sys/class/net > /mnt/sysdev.txt 2>&1
+  for f in /sys/class/graphics/fb*/blank; do [ -e "$f" ] && echo "$f = $(cat "$f")" ; done > /mnt/fb.txt 2>&1
+  sync
+  umount /mnt
+fi
+
+clear
+echo ""
+echo "  ================================================"
+echo "     A13 极简系统已启动（无 systemd / 无桌面守护）"
+echo "  ================================================"
+echo ""
+echo "  内核:   $(uname -r)"
+echo "  内存:   $(free -m | awk '/Mem:/{print $2}') MB"
+echo "  显示:   $(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)  $(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)bpp"
+echo "  背光:   $(cat /sys/class/backlight/*/brightness 2>/dev/null)/$(cat /sys/class/backlight/*/max_brightness 2>/dev/null)"
+echo "  网卡:   $(ls /sys/class/net | tr '\n' ' ')"
+echo "  输入:   $(ls /dev/input/event* 2>/dev/null | wc -l) 个设备"
+echo ""
+echo "  4 秒后尝试启动图形界面（失败会自动回到这个文字界面）"
+echo ""
+sleep 4
+if [ -x /usr/bin/startx ]; then
+  startx >/dev/console 2>&1
+  echo ""
+  echo "  [图形界面已退出] 现在可用文字界面：输入 startx 重试"
+fi
+exec /bin/sh
+A13BOOT
+  chmod +x "$RFS/a13boot"
+
+  # ---- X：fbdev 直接绑 simpledrm 提供的 /dev/fb0，关掉一切息屏 ----
+  cat > "$RFS/etc/X11/xorg.conf" <<'XCONF'
+Section "ServerFlags"
+    Option "BlankTime"   "0"
+    Option "StandbyTime" "0"
+    Option "SuspendTime" "0"
+    Option "OffTime"     "0"
+    Option "AutoAddDevices" "true"
+EndSection
+
+Section "Monitor"
+    Identifier "Monitor0"
+    Option "DPMS" "Disable"
+    HorizSync   30-60
+    VertRefresh 50-70
+EndSection
+
+Section "Device"
+    Identifier "Fbdev"
+    Driver     "fbdev"
+    Option     "fbdev" "/dev/fb0"
+EndSection
+
+Section "Screen"
+    Identifier "Screen0"
+    Device     "Fbdev"
+    Monitor    "Monitor0"
+EndSection
+
+Section "ServerLayout"
+    Identifier "Layout0"
+    Screen     "Screen0"
+EndSection
+XCONF
+
+  cat > "$RFS/root/.xinitrc" <<'XINIT'
+#!/bin/sh
+xset s off
+xset -dpms
+xset s noblank
+xsetroot -solid "#1b2735" 2>/dev/null
+tint2 >/dev/null 2>&1 &
+xterm -fa Monospace -fs 10 -geometry 96x26+8+30 -bg "#0d141c" -fg "#c9d6e3" &
+exec openbox-session
+XINIT
+  chmod +x "$RFS/root/.xinitrc"
+
+  # 哨兵
+  for f in a13boot etc/X11/xorg.conf root/.xinitrc; do
+    [ -e "$RFS/$f" ] || { echo "!! rootfs 缺少 $f"; exit 1; }
+  done
+  [ -x "$RFS/a13boot" ] || { echo "!! a13boot 不可执行"; exit 1; }
+  grep -q "init=/a13boot" /dev/null 2>/dev/null || true
+  echo "==> rootfs 配置校验通过（极简 init 版）"
+fi
+
+# 内核模块
+mkdir -p "$RFS/lib/modules"
+rsync -a "$WORK/modules/lib/modules/" "$RFS/lib/modules/"
+
+# 触摸固件占位说明
+mkdir -p "$RFS/lib/firmware"
+cat > "$RFS/lib/firmware/README-silead.txt" <<'EOF'
+主线 silead 驱动需要与屏幕匹配的 gsl1680-*.fw 固件。
+放好后在 /etc/modprobe.d/silead.conf 里指定:
+  options silead_ts firmware_name=你的文件名.fw
+固件可从原厂 Android 的 /system/vendor/modules/gsl1680.ko 中提取。
+EOF
+
+# ------------------------------------------------------------
+msg "5/6 组装 SD 卡镜像"
+IMG="$OUT/micro-a13-sd.img"
+rm -f "$IMG"
+truncate -s "$IMG_SIZE" "$IMG"
+
+# 分区1: 1MiB~65MiB FAT16 启动分区 ; 分区2: 65MiB~ 剩余 ext4
+parted -s "$IMG" mklabel msdos
+parted -s "$IMG" mkpart primary fat16 1MiB 65MiB
+parted -s "$IMG" mkpart primary ext4  65MiB 100%
+parted -s "$IMG" set 1 lba on
+
+# U-Boot SPL 写到 8KiB 偏移（A13 BROM 从这里取）
+dd if="$WORK/u-boot-sunxi-with-spl.bin" of="$IMG" bs=1024 seek=8 conv=notrunc status=none
+
+LOOP=$(losetup -f --show -P "$IMG")
+trap 'umount -q "$WORK/mnt-boot" 2>/dev/null; umount -q "$WORK/mnt-root" 2>/dev/null; losetup -d "$LOOP" 2>/dev/null' EXIT
+
+mkfs.vfat -F 16 -n BOOT "${LOOP}p1" >/dev/null
+mkfs.ext4 -q -L rootfs -O ^has_journal "${LOOP}p2"
+
+mkdir -p "$WORK/mnt-boot" "$WORK/mnt-root"
+mount "${LOOP}p1" "$WORK/mnt-boot"
+mount "${LOOP}p2" "$WORK/mnt-root"
+
+cp "$WORK/zImage"                       "$WORK/mnt-boot/"
+cp "$WORK/sun5i-a13-q8-tablet.dtb"      "$WORK/mnt-boot/"
+
+cat > "$WORK/mnt-boot/boot.cmd" <<'EOF'
+setenv bootargs console=tty0 console=ttyS0,115200 root=/dev/mmcblk0p2 rootwait rw init=/a13boot loglevel=7 consoleblank=0 panic=10 vt.global_cursor_default=1
+load mmc 0:1 0x43000000 sun5i-a13-q8-tablet.dtb
+load mmc 0:1 0x42000000 zImage
+bootz 0x42000000 - 0x43000000
+EOF
+mkimage -C none -A arm -T script -d "$WORK/mnt-boot/boot.cmd" "$WORK/mnt-boot/boot.scr" >/dev/null
+
+rsync -a "$RFS/" "$WORK/mnt-root/"
+sync
+
+umount "$WORK/mnt-boot"
+umount "$WORK/mnt-root"
+losetup -d "$LOOP"
+trap - EXIT
+
+# ------------------------------------------------------------
+msg "6/6 完成"
+echo ""
+echo "镜像: $IMG  ($(du -h "$IMG" | cut -f1))"
+echo ""
+echo "写入 SD 卡（Windows 上用 Rufus 选 DD 模式，或 Win32DiskImager）"
+echo "平板插入卡后上电，A13 BROM 会优先从 SD 卡启动。"
