@@ -309,8 +309,9 @@ EOF
     apt-get install -y --no-install-recommends \
       xserver-xorg xserver-xorg-input-libinput xserver-xorg-video-fbdev \
       xserver-xorg-legacy x11-xserver-utils xinit openbox xterm \
-      netsurf-gtk fonts-dejavu-core i2c-tools iproute2 ifupdown iw \
-      net-tools nano procps
+      netsurf-gtk fonts-dejavu-core xfonts-base \
+      i2c-tools iproute2 ifupdown iw net-tools nano procps
+    fc-cache -f >/dev/null 2>&1 || true
     apt-get clean
     rm -rf /var/lib/apt/lists/*
     mkdir -p /root/.config/openbox /etc/X11/xorg.conf.d /mnt /run /tmp
@@ -331,81 +332,84 @@ EOF
 #!/bin/sh
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export TERM=linux
-mount -t proc     proc     /proc 2>/dev/null
-mount -t sysfs    sysfs    /sys  2>/dev/null
-mount -t devtmpfs devtmpfs /dev  2>/dev/null
+
+# 每步都记到 /mnt/bootlog.txt（FAT 分区）——这是我"看见"平板的唯一通道
+LOG=/tmp/bootlog.txt
+: > "$LOG"
+log() { echo "[a13boot] $*" >> "$LOG"; }
+
+log "start"
+mount -t proc     proc     /proc 2>/dev/null; log "mount proc rc=$?"
+mount -t sysfs    sysfs    /sys  2>/dev/null; log "mount sysfs rc=$?"
+mount -t devtmpfs devtmpfs /dev  2>/dev/null; log "mount devtmpfs rc=$?"
 mkdir -p /dev/pts /dev/shm /run /tmp /mnt
 mount -t devpts devpts /dev/pts 2>/dev/null
 mount -t tmpfs  tmpfs  /dev/shm 2>/dev/null
 mount -t tmpfs  tmpfs  /run     2>/dev/null
 mount -t tmpfs  tmpfs  /tmp     2>/dev/null
 
-# 512MB 内存太紧：用压缩内存当交换，跑图形界面时不容易卡死
+# 先把 FAT 挂上，日志立刻能落盘
+if mount -t vfat -o rw /dev/mmcblk0p1 /mnt 2>/dev/null; then
+  FAT=yes
+  log "fat mount ok"
+  cp "$LOG" /mnt/bootlog.txt 2>/dev/null
+else
+  FAT=no
+  log "fat mount FAILED: mmc nodes = $(ls /dev/mmcblk* 2>&1)"
+fi
+
+# zram 交换（512MB 内存防卡死）
 if command -v modprobe >/dev/null 2>&1 && modprobe zram 2>/dev/null; then
   if [ -e /sys/block/zram0/disksize ]; then
     echo 100M > /sys/block/zram0/disksize 2>/dev/null
-    if mkswap /dev/zram0 >/dev/null 2>&1; then
-      swapon /dev/zram0 2>/dev/null && echo "zram swap 已启用"
-    fi
+    mkswap /dev/zram0 >/dev/null 2>&1 && swapon /dev/zram0 2>/dev/null && log "zram on"
   fi
 fi
 
-# 解除 framebuffer 空白（内核若把 console 关掉，这一步把它拉回来）
-for f in /sys/class/graphics/fb*/blank; do
-  [ -e "$f" ] && echo 0 > "$f" 2>/dev/null
-done
+for f in /sys/class/graphics/fb*/blank; do [ -e "$f" ] && echo 0 > "$f" 2>/dev/null; done
+log "fb0 = $(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null) $(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)bpp"
 
-# 诊断落盘：即使屏幕全黑，插回电脑也能从 FAT 分区读到
-FAT=no
-if mount -t vfat -o rw /dev/mmcblk0p1 /mnt 2>/dev/null; then
-  FAT=yes
+# 诊断落盘
+if [ "$FAT" = yes ]; then
   dmesg > /mnt/dmesg.txt 2>&1
   uname -a > /mnt/version.txt 2>&1
   free -m > /mnt/mem.txt 2>&1
   ls -l /sys/class/graphics /sys/class/backlight /sys/class/net > /mnt/sysdev.txt 2>&1
-  for f in /sys/class/graphics/fb*/blank; do [ -e "$f" ] && echo "$f = $(cat "$f")" ; done > /mnt/fb.txt 2>&1
   ls -l /dev/input/ > /mnt/input.txt 2>&1
-  sync
+  log "diag written"
 fi
 
 clear
-echo ""
 echo "  ================================================"
 echo "     A13 极简系统已启动"
 echo "  ================================================"
+echo "  内核 $(uname -r) / 内存 $(free -m | awk '/Mem:/{print $2}')MB"
+echo "  显示 $(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null) $(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)bpp"
+echo "  输入 $(ls /dev/input/event* 2>/dev/null | wc -l) 个设备"
 echo ""
-echo "  内核:   $(uname -r)"
-echo "  内存:   $(free -m | awk '/Mem:/{print $2}') MB"
-echo "  显示:   $(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)  $(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)bpp"
-echo "  背光:   $(cat /sys/class/backlight/*/brightness 2>/dev/null)/$(cat /sys/class/backlight/*/max_brightness 2>/dev/null)"
-echo "  网卡:   $(ls /sys/class/net | tr '\n' ' ')"
-echo "  输入:   $(ls /dev/input/event* 2>/dev/null | wc -l) 个设备"
-echo ""
-echo "  3 秒后进入图形界面（失败会回到这个文字界面）"
-echo ""
+echo "  3 秒后进入图形界面"
 sleep 3
 
-# 关键修正：HOME 必须指向 /root。
-# 之前 init 继承的 HOME 是 "/"，startx 找不到 /root/.xinitrc，
-# 于是退回系统默认会话（Debian 默认会话里什么都没装）——
-# 结果就是"只有鼠标指针、桌面全空"。这里显式指定。
+# HOME 必须指向 /root，否则 startx 找不到 /root/.xinitrc
 export HOME=/root
 export XDG_CONFIG_HOME=/root/.config
 cd /root 2>/dev/null || cd /
 
 if [ -x /usr/bin/startx ]; then
+  log "startx begin"
   startx /root/.xinitrc >/dev/console 2>&1
-  echo ""
-  echo "  [图形界面已退出] 输入 startx 可重试"
+  log "startx returned rc=$?"
+  echo "  [图形界面已退出]"
   if [ "$FAT" = yes ]; then
     cp /var/log/Xorg.0.log /mnt/xorg.log 2>/dev/null
+    cp "$LOG" /mnt/bootlog.txt 2>/dev/null
     sync
   fi
 fi
-[ "$FAT" = yes ] && umount /mnt 2>/dev/null
+[ "$FAT" = yes ] && { cp "$LOG" /mnt/bootlog.txt 2>/dev/null; umount /mnt 2>/dev/null; }
 exec /bin/sh
 A13BOOT
-  chmod +x "$RFS/a13boot"
+  chmod +x "$RFS/a13boot" 
 
   # ---- X：fbdev 直接绑 simpledrm 提供的 /dev/fb0，关掉一切息屏 ----
   cat > "$RFS/etc/X11/xorg.conf" <<'XCONF'
@@ -453,7 +457,7 @@ xset s noblank  2>/dev/null
 xsetroot -solid "#1b2735" 2>/dev/null
 
 # 先起一个终端：不管窗口管理器成不成，屏幕上都一定有东西
-xterm -fa Monospace -fs 10 -geometry 92x24+8+30 \
+xterm -ut -fa "DejaVu Sans Mono" -fs 10 -geometry 92x24+8+30 \
       -bg "#0d141c" -fg "#c9d6e3" -T "A13 终端" &
 sleep 1
 
@@ -473,7 +477,7 @@ XINIT
 <?xml version="1.0" encoding="UTF-8"?>
 <openbox_menu xmlns="http://openbox.org/3.4/menu">
 <menu id="root-menu" label="A13">
-  <item label="终端"><action name="Execute"><execute>xterm -fa Monospace -fs 10 -bg #0d141c -fg #c9d6e3</execute></action></item>
+  <item label="终端"><action name="Execute"><execute>xterm -ut -fa "DejaVu Sans Mono" -fs 10 -bg #0d141c -fg #c9d6e3</execute></action></item>
   <item label="浏览器 (NetSurf)"><action name="Execute"><execute>netsurf-gtk</execute></action></item>
   <separator/>
   <item label="重启图形界面"><action name="Execute"><execute>pkill Xorg</execute></action></item>
