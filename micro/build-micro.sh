@@ -148,28 +148,45 @@ scripts/config --enable CONFIG_LOGO_LINUX_CLUT224
 scripts/config --disable CONFIG_PWM_SYSFS
 make olddefconfig
 
-# 哨兵：确认关键配置真的落进 .config 了（否则编译一小时才发现白做）
+# ============================================================
+# 强制关键驱动 =y（编进内核）。
+# 教训：scripts/config --enable 对已经是 =m 的符号不会升级成 =y，
+# 导致极简 init 不加载模块时，evdev/usbhid/nls 全是模块 -> 没输入、vfat 挂不上。
+# 这里改用 sed 直接改，再 olddefconfig 一次，最后严格校验必须 =y。
+# ============================================================
+FORCE_Y="NLS_CODEPAGE_437 NLS_ISO8859_1 \
+         INPUT_EVDEV INPUT_MOUSEDEV INPUT_UINPUT \
+         HID HID_GENERIC USB_HID \
+         USB_EHCI_HCD USB_OHCI_HCD USB_MUSB_HDRC USB_MUSB_SUNXI \
+         MMC_SUNXI REGULATOR_AXP20X AXP20X_POWER \
+         TOUCHSCREEN_SILEAD TOUCHSCREEN_EDT_FT5X06 TOUCHSCREEN_GOODIX"
+for sym in $FORCE_Y; do
+  sed -i "s/^CONFIG_${sym}=m$/CONFIG_${sym}=y/" .config
+  sed -i "s/^# CONFIG_${sym} is not set$/CONFIG_${sym}=y/" .config
+done
+make olddefconfig
+
+# 严格哨兵：关键驱动必须是 =y（=m 也不行，因为极简 init 不加载模块）
 CRIT=""
-for sym in PINCTRL_AXP209 FRAMEBUFFER_CONSOLE DRM DRM_SIMPLEDRM REGULATOR_AXP20X \
-           NLS_CODEPAGE_437 NLS_ISO8859_1 INPUT_EVDEV INPUT_MOUSEDEV; do
-  if ! grep -qE "^CONFIG_${sym}=(y|m)" .config; then CRIT="$CRIT $sym"; fi
+for sym in $FORCE_Y PINCTRL_AXP209 FRAMEBUFFER_CONSOLE DRM DRM_SIMPLEDRM; do
+  if ! grep -qE "^CONFIG_${sym}=y" .config; then
+    CRIT="$CRIT $sym=$(grep -E "^CONFIG_${sym}=" .config 2>/dev/null | tr -d '\n')"
+  fi
 done
 if [ -n "$CRIT" ]; then
-  echo "!! 致命：以下配置未生效:$CRIT"
-  echo "!! 中止构建，避免产出一个必然黑屏的镜像"
+  echo "!! 致命：以下配置不是 =y（可能编成了模块或没启用）:$CRIT"
+  echo "!! 中止构建，避免产出没输入/挂不上 FAT 的镜像"
   exit 1
 fi
-for sym in DRM_FBDEV_EMULATION AXP20X_POWER MMC_SUNXI \
-           REGULATOR_AXP20X AXP20X_POWER MMC_SUNXI TOUCHSCREEN_SILEAD; do
-  grep -qE "^CONFIG_${sym}=(y|m)" .config || echo "   [警告] $sym 未生效"
-done
 if grep -qE "^CONFIG_DRM_SUN4I=(y|m)" .config; then
   echo "!! DRM_SUN4I 仍被启用：它会重新初始化屏幕并关掉背光" 
   echo "!! 中止构建" 
   exit 1
 fi
-echo "关键配置全部就绪（简化显示路径：仅 simpledrm 接管 U-Boot framebuffer）"
-grep -E "^CONFIG_(PINCTRL_AXP209|BACKLIGHT_PWM|FRAMEBUFFER_CONSOLE|DRM_SIMPLEDRM|DRM_SUN4I)=" .config
+echo "关键配置全部编进内核（=y）："
+for sym in $FORCE_Y PINCTRL_AXP209 FRAMEBUFFER_CONSOLE DRM_SIMPLEDRM; do
+  grep -E "^CONFIG_${sym}=y" .config
+done
 
 # 内核 zImage/模块的编译移到设备树补丁之后（见下面 3.5/6 段）
 
@@ -321,7 +338,7 @@ EOF
       xserver-xorg xserver-xorg-input-libinput xserver-xorg-video-fbdev \
       xserver-xorg-legacy x11-xserver-utils xinit openbox xterm \
       netsurf-gtk fonts-dejavu-core xfonts-base \
-      i2c-tools iproute2 ifupdown iw net-tools nano procps
+      i2c-tools iproute2 ifupdown iw net-tools nano procps kmod
     fc-cache -f >/dev/null 2>&1 || true
     apt-get clean
     rm -rf /var/lib/apt/lists/*
@@ -387,6 +404,10 @@ uname -a  > /root/logs/version.txt  2>&1
 free -m   > /root/logs/mem.txt      2>&1
 ls -l /sys/class/graphics /sys/class/backlight /sys/class/net > /root/logs/sysdev.txt 2>&1
 ls -l /dev/input/ > /root/logs/input.txt 2>&1
+# 触摸芯片型号探测：扫 I2C1 总线，看 0x40 等地址上是什么芯片
+for bus in 0 1 2; do
+  i2cdetect -y "$bus" > "/root/logs/i2c${bus}.txt" 2>&1
+done
 cp "$LOG" /root/logs/bootlog.txt 2>/dev/null
 if [ "$FAT" = yes ]; then
   cp /root/logs/*.txt /mnt/ 2>/dev/null
@@ -409,13 +430,24 @@ export HOME=/root
 export XDG_CONFIG_HOME=/root/.config
 cd /root 2>/dev/null || cd /
 
-# 尽量加载所有可用模块（depmod 失败也不影响已经编进内核的驱动）
+# 尽量加载所有可用模块（关键驱动已编进内核，这里只是兜底，失败也不影响）
 if command -v depmod >/dev/null 2>&1; then
   depmod -a 2>/dev/null
-  for m in nls_cp437 nls_iso8859_1 evdev mousedev zram; do
+  for m in nls_cp437 nls_iso8859_1 evdev mousedev usbhid hid_generic hid-generic zram; do
     modprobe "$m" 2>/dev/null
   done
 fi
+# insmod 兜底：直接按路径加载（绕过 depmod/modprobe 的依赖解析）
+for ko in /lib/modules/*/kernel/fs/nls/nls_cp437.ko* \
+          /lib/modules/*/kernel/fs/nls/nls_iso8859_1.ko* \
+          /lib/modules/*/kernel/drivers/input/evdev.ko* \
+          /lib/modules/*/kernel/drivers/input/mousedev.ko* \
+          /lib/modules/*/kernel/drivers/hid/usbhid/usbhid.ko* \
+          /lib/modules/*/kernel/drivers/hid/hid-generic.ko* \
+          /lib/modules/*/kernel/drivers/hid/hid.ko*; do
+  [ -f "$ko" ] && insmod "$ko" 2>/dev/null
+done
+log "input nodes = $(ls /dev/input/ 2>&1)"
 
 if [ -x /usr/bin/startx ]; then
   log "startx begin"
