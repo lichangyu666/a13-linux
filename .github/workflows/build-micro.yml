@@ -62,16 +62,17 @@ jobs:
             export DISPLAY=:99 HOME=/root PATH=/usr/sbin:/usr/bin:/sbin:/bin
             echo "== xterm version =="; xterm -version 2>&1
             echo "== openbox version =="; openbox --version 2>&1 | head -1
-            echo "== dejavu mono fonts =="; fc-list 2>/dev/null | grep -ci "dejavu sans mono"
-            echo "== launch xterm =="
-            xterm -ut -fa "DejaVu Sans Mono" -fs 10 -e /bin/true &
-            XP=$!; sleep 4
-            if kill -0 $XP 2>/dev/null; then echo "XTERM_RUNNING"; else echo "XTERM_DEAD"; fi
+            echo "== launch xterm -fn fixed (与 .xinitrc 一致) =="
+            xterm -ut -fn fixed -geometry 80x22+8+30 -T "A13 终端" &
+            XP=$!; sleep 5
+            if kill -0 $XP 2>/dev/null; then echo "XTERM_FIXED_RUNNING"; else echo "XTERM_FIXED_DEAD"; fi
             echo "== launch openbox =="
             openbox --sm-disable >/tmp/ob.log 2>&1 &
             OB=$!; sleep 3
             if kill -0 $OB 2>/dev/null; then echo "OPENBOX_RUNNING"; else echo "OPENBOX_DEAD"; cat /tmp/ob.log; fi
             echo "== xsetroot =="; xsetroot -solid "#1b2735" && echo "XSETROOT_OK"
+            echo "== 模拟 .xinitrc 的 wait-for-X 循环 =="
+            for i in 1 2 3 4 5; do if xset q >/dev/null 2>&1; then echo "X_READY_AFTER_${i}"; break; fi; sleep 0.5; done
           '
           sudo umount work/rootfs/dev/pts 2>/dev/null || true
           sudo umount work/rootfs/dev work/rootfs/proc work/rootfs/sys work/rootfs/tmp 2>/dev/null || true
