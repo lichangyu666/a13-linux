@@ -95,6 +95,16 @@ scripts/config --disable CONFIG_FB_SIMPLE
 scripts/config --enable CONFIG_I2C_CHARDEV
 scripts/config --enable CONFIG_MMC_SUNXI
 scripts/config --enable CONFIG_RTL8XXXU
+# --- 关键驱动直接编进内核（=y）：极简 init 不加载模块也能用 ---
+# 1) NLS 编进内核：否则 vfat 挂载报 "codepage not found"，bootlog.txt 写不进 FAT
+scripts/config --enable CONFIG_NLS_CODEPAGE_437
+scripts/config --enable CONFIG_NLS_ISO8859_1
+# 2) 输入子系统编进内核：否则 /dev/input/event* 不存在，X 里触摸/鼠标都没反应
+scripts/config --enable CONFIG_INPUT_EVDEV
+scripts/config --enable CONFIG_INPUT_MOUSEDEV
+scripts/config --enable CONFIG_INPUT_UINPUT
+# 3) 触摸/鼠标相关输入设备类
+scripts/config --enable CONFIG_INPUT_TOUCHSCREEN
 # --- USB 控制器（dmesg 显示完全没有 ehci/ohci/musb probe，WiFi 和鼠标都靠它）---
 scripts/config --enable CONFIG_USB
 scripts/config --enable CONFIG_USB_SUPPORT
@@ -140,7 +150,8 @@ make olddefconfig
 
 # 哨兵：确认关键配置真的落进 .config 了（否则编译一小时才发现白做）
 CRIT=""
-for sym in PINCTRL_AXP209 FRAMEBUFFER_CONSOLE DRM DRM_SIMPLEDRM REGULATOR_AXP20X; do
+for sym in PINCTRL_AXP209 FRAMEBUFFER_CONSOLE DRM DRM_SIMPLEDRM REGULATOR_AXP20X \
+           NLS_CODEPAGE_437 NLS_ISO8859_1 INPUT_EVDEV INPUT_MOUSEDEV; do
   if ! grep -qE "^CONFIG_${sym}=(y|m)" .config; then CRIT="$CRIT $sym"; fi
 done
 if [ -n "$CRIT" ]; then
@@ -369,13 +380,16 @@ fi
 for f in /sys/class/graphics/fb*/blank; do [ -e "$f" ] && echo 0 > "$f" 2>/dev/null; done
 log "fb0 = $(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null) $(cat /sys/class/graphics/fb0/bits_per_pixel 2>/dev/null)bpp"
 
-# 诊断落盘
+# 诊断落盘（ext4 根目录 + FAT 都写，vfat 挂不上时 ext4 的也能拿到）
+mkdir -p /root/logs 2>/dev/null
+dmesg     > /root/logs/dmesg.txt    2>&1
+uname -a  > /root/logs/version.txt  2>&1
+free -m   > /root/logs/mem.txt      2>&1
+ls -l /sys/class/graphics /sys/class/backlight /sys/class/net > /root/logs/sysdev.txt 2>&1
+ls -l /dev/input/ > /root/logs/input.txt 2>&1
+cp "$LOG" /root/logs/bootlog.txt 2>/dev/null
 if [ "$FAT" = yes ]; then
-  dmesg > /mnt/dmesg.txt 2>&1
-  uname -a > /mnt/version.txt 2>&1
-  free -m > /mnt/mem.txt 2>&1
-  ls -l /sys/class/graphics /sys/class/backlight /sys/class/net > /mnt/sysdev.txt 2>&1
-  ls -l /dev/input/ > /mnt/input.txt 2>&1
+  cp /root/logs/*.txt /mnt/ 2>/dev/null
   log "diag written"
 fi
 
@@ -395,24 +409,78 @@ export HOME=/root
 export XDG_CONFIG_HOME=/root/.config
 cd /root 2>/dev/null || cd /
 
+# 尽量加载所有可用模块（depmod 失败也不影响已经编进内核的驱动）
+if command -v depmod >/dev/null 2>&1; then
+  depmod -a 2>/dev/null
+  for m in nls_cp437 nls_iso8859_1 evdev mousedev zram; do
+    modprobe "$m" 2>/dev/null
+  done
+fi
+
 if [ -x /usr/bin/startx ]; then
   log "startx begin"
+  # 首选 modesetting 驱动（simpledrm/DRM 的正确路径），
+  # 秒退(rc!=0)说明 X server 起不来，再退回 fbdev 兜底
+  cp /etc/X11/xorg.conf.modesetting /etc/X11/xorg.conf 2>/dev/null
   startx /root/.xinitrc >/dev/console 2>&1
-  log "startx returned rc=$?"
-  echo "  [图形界面已退出]"
-  if [ "$FAT" = yes ]; then
-    cp /var/log/Xorg.0.log /mnt/xorg.log 2>/dev/null
-    cp "$LOG" /mnt/bootlog.txt 2>/dev/null
-    sync
+  rc=$?
+  log "startx(modesetting) returned rc=$rc"
+  cp /var/log/Xorg.0.log /root/logs/xorg-modesetting.log 2>/dev/null
+  if [ "$rc" != 0 ]; then
+    log "modesetting 起不来，退回 fbdev"
+    cp /etc/X11/xorg.conf.fbdev /etc/X11/xorg.conf 2>/dev/null
+    startx /root/.xinitrc >/dev/console 2>&1
+    log "startx(fbdev) returned rc=$?"
+    cp /var/log/Xorg.0.log /root/logs/xorg-fbdev.log 2>/dev/null
   fi
+  echo "  [图形界面已退出]"
+  cp /var/log/Xorg.0.log /root/logs/xorg.log 2>/dev/null
+  cp "$LOG" /root/logs/bootlog.txt 2>/dev/null
+  sync
 fi
-[ "$FAT" = yes ] && { cp "$LOG" /mnt/bootlog.txt 2>/dev/null; umount /mnt 2>/dev/null; }
+cp "$LOG" /root/logs/bootlog.txt 2>/dev/null
+[ "$FAT" = yes ] && { cp "$LOG" /mnt/bootlog.txt 2>/dev/null; cp /root/logs/*.txt /mnt/ 2>/dev/null; umount /mnt 2>/dev/null; }
 exec /bin/sh
 A13BOOT
   chmod +x "$RFS/a13boot" 
 
-  # ---- X：fbdev 直接绑 simpledrm 提供的 /dev/fb0，关掉一切息屏 ----
-  cat > "$RFS/etc/X11/xorg.conf" <<'XCONF'
+  # ---- X 配置：首选 modesetting（simpledrm/DRM 的正确驱动），fbdev 作为兜底 ----
+  # modesetting 走 DRM/KMS，能正确接管 simpledrm 的 framebuffer；
+  # fbdev 走 /dev/fb0，作为极简 fallback。
+  cat > "$RFS/etc/X11/xorg.conf.modesetting" <<'XCONF'
+Section "ServerFlags"
+    Option "BlankTime"   "0"
+    Option "StandbyTime" "0"
+    Option "SuspendTime" "0"
+    Option "OffTime"     "0"
+    Option "AutoAddDevices" "true"
+EndSection
+
+Section "Monitor"
+    Identifier "Monitor0"
+    Option "DPMS" "Disable"
+    HorizSync   30-60
+    VertRefresh 50-70
+EndSection
+
+Section "Device"
+    Identifier "Modeset"
+    Driver     "modesetting"
+EndSection
+
+Section "Screen"
+    Identifier "Screen0"
+    Device     "Modeset"
+    Monitor    "Monitor0"
+EndSection
+
+Section "ServerLayout"
+    Identifier "Layout0"
+    Screen     "Screen0"
+EndSection
+XCONF
+
+  cat > "$RFS/etc/X11/xorg.conf.fbdev" <<'XCONF2'
 Section "ServerFlags"
     Option "BlankTime"   "0"
     Option "StandbyTime" "0"
@@ -444,29 +512,49 @@ Section "ServerLayout"
     Identifier "Layout0"
     Screen     "Screen0"
 EndSection
-XCONF
+XCONF2
+  # 默认用 modesetting
+  cp "$RFS/etc/X11/xorg.conf.modesetting" "$RFS/etc/X11/xorg.conf"
 
   cat > "$RFS/root/.xinitrc" <<'XINIT'
 #!/bin/sh
+# 每步都写日志到 ext4 根目录，方便事后定位
+DLOG=/root/logs/desktop.log
+mkdir -p /root/logs 2>/dev/null
+: > "$DLOG" 2>/dev/null
+dlog() { echo "[xinitrc] $*" >> "$DLOG" 2>/dev/null; }
+dlog "start $(date)"
+
+# 关键：慢速 A13 上 Xorg 初始化要 2~5 秒，先等它真正就绪，
+# 否则下面 xsetroot/xterm 会因连不上 X 而静默失败，只剩一个光标。
+for i in $(seq 1 40); do
+  if xset q >/dev/null 2>&1; then dlog "X ready after ${i} try"; break; fi
+  sleep 0.5
+done
+
 # 关掉一切息屏/屏保
 xset s off      2>/dev/null
 xset -dpms      2>/dev/null
 xset s noblank  2>/dev/null
 
 # 深色桌面底
-xsetroot -solid "#1b2735" 2>/dev/null
+xsetroot -solid "#1b2735" 2>/dev/null && dlog "bg ok"
 
-# 先起一个终端：不管窗口管理器成不成，屏幕上都一定有东西
-xterm -ut -fa "DejaVu Sans Mono" -fs 10 -geometry 92x24+8+30 \
-      -bg "#0d141c" -fg "#c9d6e3" -T "A13 终端" &
+# 终端：优先位图字体 fixed（不依赖 fontconfig，最稳），DejaVu 兜底
+xterm -ut -fn fixed -geometry 80x22+8+30 \
+      -bg "#0d141c" -fg "#c9d6e3" -T "A13 终端" >> "$DLOG" 2>&1 &
+dlog "xterm pid $!"
 sleep 1
 
 # 窗口管理器：标题栏、拖动窗口、右键菜单都靠它
 if command -v openbox >/dev/null 2>&1; then
+  dlog "openbox start"
   exec openbox
 elif command -v twm >/dev/null 2>&1; then
+  dlog "twm start"
   exec twm
 else
+  dlog "no wm, wait"
   wait
 fi
 XINIT
@@ -477,7 +565,7 @@ XINIT
 <?xml version="1.0" encoding="UTF-8"?>
 <openbox_menu xmlns="http://openbox.org/3.4/menu">
 <menu id="root-menu" label="A13">
-  <item label="终端"><action name="Execute"><execute>xterm -ut -fa "DejaVu Sans Mono" -fs 10 -bg #0d141c -fg #c9d6e3</execute></action></item>
+  <item label="终端"><action name="Execute"><execute>xterm -ut -fn fixed -bg #0d141c -fg #c9d6e3</execute></action></item>
   <item label="浏览器 (NetSurf)"><action name="Execute"><execute>netsurf-gtk</execute></action></item>
   <separator/>
   <item label="重启图形界面"><action name="Execute"><execute>pkill Xorg</execute></action></item>
@@ -487,7 +575,8 @@ XINIT
 MENU
 
   # 哨兵
-  for f in a13boot etc/X11/xorg.conf root/.xinitrc root/.config/openbox/menu.xml; do
+  for f in a13boot etc/X11/xorg.conf etc/X11/xorg.conf.modesetting etc/X11/xorg.conf.fbdev \
+           root/.xinitrc root/.config/openbox/menu.xml; do
     [ -e "$RFS/$f" ] || { echo "!! rootfs 缺少 $f"; exit 1; }
   done
   [ -x "$RFS/a13boot" ] || { echo "!! a13boot 不可执行"; exit 1; }
