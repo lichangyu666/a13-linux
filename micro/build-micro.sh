@@ -199,31 +199,24 @@ if ! grep -q "touchscreen@${TOUCH_REG#0x}" "$DTS" 2>/dev/null; then
 /* --- 由构建脚本追加：启用触摸屏 --- */
 &i2c1 {
 	status = "okay";
+	/* GSL1680 要求 400KHz，100KHz 下会不可靠（linux-sunxi 实测） */
+	clock-frequency = <400000>;
 };
 
-/* 触摸芯片供电：PB3 (pio 1, pin 3)，2.8V 常开。
- * silead 驱动只认 vddio-supply / avdd-supply，不认 power-gpios。 */
-/ {
-	reg_touch: regulator-touch {
-		compatible = "regulator-fixed";
-		regulator-name = "vdd-touch";
-		regulator-min-microvolt = <2800000>;
-		regulator-max-microvolt = <2800000>;
-		gpio = <&pio 1 3 0>;
-		enable-active-high;
-		regulator-always-on;
-		startup-delay-us = <10000>;
-	};
-};
-
+/*
+ * GSL1680 触摸：PB3 是 shutdown 控制脚（power-gpios 拉高才上电），
+ * 不是供电 regulator。之前错用 vddio-supply/avdd-supply 抢占了 PB3，
+ * 导致 silead 驱动请求 power-gpios 报 -EBUSY，芯片一直处于低功耗、
+ * i2cdetect 都扫不到 0x40。中断脚 PG11 (EINT11)，下降沿触发。
+ */
 &touchscreen {
-	compatible = "$TOUCH_COMPAT";
-	reg = <$TOUCH_REG>;
-	firmware-name = "gsl1680-q8.fw";
+	compatible = "silead,gsl1680";
+	reg = <0x40>;
+	interrupt-parent = <&pio>;
+	interrupts = <6 11 2>;  /* PG11, IRQ_TYPE_EDGE_FALLING */
+	power-gpios = <&pio 1 3 0>;  /* PB3, GPIO_ACTIVE_HIGH */
 	touchscreen-size-x = <800>;
 	touchscreen-size-y = <480>;
-	vddio-supply = <&reg_touch>;
-	avdd-supply = <&reg_touch>;
 	status = "okay";
 };
 
@@ -289,9 +282,23 @@ if ! grep -q "touchscreen@${TOUCH_REG#0x}" "$DTS" 2>/dev/null; then
 	status = "okay";
 };
 
-/* --- micro-USB 从 OTG 改成 host，才能给外接鼠标/键盘供电 --- */
+/* --- USB：A13 的 usbphy/otg/ehci/ohci 默认全是 disabled，必须显式打开，
+ *     否则 USB 鼠标/键盘/USB WiFi 完全没反应（dmesg 里连 probe 都没有）--- */
+&usbphy {
+	status = "okay";
+};
+
 &usb_otg {
 	dr_mode = "host";
+	status = "okay";
+};
+
+&ehci0 {
+	status = "okay";
+};
+
+&ohci0 {
+	status = "okay";
 };
 EOF
 if ! make -j"$(nproc)" allwinner/sun5i-a13-q8-tablet.dtb; then
